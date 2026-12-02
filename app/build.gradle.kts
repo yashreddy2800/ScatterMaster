@@ -13,8 +13,8 @@ android {
         applicationId = "com.scattermaster.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.4.0"
+        versionCode = 5
+        versionName = "1.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -72,6 +72,8 @@ dependencies {
     implementation(libs.litertlm.android)
     implementation(libs.mlkit.genai.prompt)
     implementation(libs.commons.compress)
+    implementation(libs.picovoice.cheetah)
+    implementation(libs.androidx.work.runtime.ktx)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

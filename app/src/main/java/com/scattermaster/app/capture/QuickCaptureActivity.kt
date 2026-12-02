@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -84,17 +87,21 @@ import java.io.File
 private enum class OverlayStage {
     RECORDING,
     TRANSCRIBING,
+    REWORDING,
     REVIEW_5S,
     SAVING,
 }
 
 /**
- * Translucent Google Assistant-style pop-up notepad activity that renders over the home screen,
- * other apps, and the lock screen when lit (`setShowWhenLocked` + `setTurnScreenOn`).
+ * Translucent Google Assistant-style pop-up notepad activity rendering over the home screen,
+ * other apps, and lock screen when lit (`setShowWhenLocked` + `setTurnScreenOn`).
  *
- * When launched via Floating Bubble, Assistant Swipe, or `"Hey Notepad"`, it captures live voice
- * until Stop / `"Stop Notepad"`, enters a 5-second editable review countdown (pausing immediately if
- * the user touches/edits), runs AI judgment with cross-referencing, saves transcript + `.wav`, and closes.
+ * Pipeline:
+ * 1. Continuous recording until user taps Stop or says `"Stop Notepad"`.
+ * 2. Local / Cloud STT transcription.
+ * 3. Optional AI Auto-Rewording (`Rewording Enabled`) fixing punctuation, spelling, and context errors.
+ * 4. Editable 5-second countdown (with one-tap `"Use raw"` revert chip & pause on touch) before AI save.
+ * 5. Zero lost recordings: closing/backing out mid-recording saves `.wav` & runs background Cloud API STT.
  */
 class QuickCaptureActivity : ComponentActivity() {
 
@@ -118,13 +125,14 @@ class QuickCaptureActivity : ComponentActivity() {
             initialSource == CaptureSource.FLOATING_BUBBLE ||
             initialSource == CaptureSource.ASSISTANT_SWIPE ||
             initialSource == CaptureSource.VOICE_WAKE ||
-            initialSource == CaptureSource.EARBUD ||
-            initialSource == CaptureSource.GESTURE_LEFT ||
-            initialSource == CaptureSource.GESTURE_RIGHT
+            initialSource == CaptureSource.EARBUD
 
         setContent {
-            ScatterMasterTheme {
-                val settings by app.settingsStore.settings.collectAsState()
+            val settings by app.settingsStore.settings.collectAsState()
+            ScatterMasterTheme(
+                themePreference = settings.themePreference,
+                designPreset = settings.designPreset,
+            ) {
                 val scope = rememberCoroutineScope()
                 var hasMic by remember {
                     mutableStateOf(
@@ -160,6 +168,7 @@ class QuickCaptureActivity : ComponentActivity() {
                     ) {
                         if (assistantVoiceMode) {
                             AssistantVoiceOverlaySheet(
+                                app = app,
                                 source = initialSource,
                                 settings = settings,
                                 prefillText = prefillText,
@@ -192,20 +201,19 @@ class QuickCaptureActivity : ComponentActivity() {
                                 startVoiceImmediately = false,
                                 hasMicPermission = hasMic,
                                 onRequestMicPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                                previewClassify = { text -> app.repository.previewClassification(text) },
-                                onSave = { text, source, device, bucketOverride, wavPath, sttEngine ->
+                                onSave = { text, source, device, wavPath, sttEngine ->
                                     scope.launch {
                                         val saved = app.repository.captureThought(
                                             rawText = text,
                                             source = source,
                                             audioDeviceName = device,
-                                            bucketOverride = bucketOverride,
+                                            bucketOverride = null,
                                             audioFilePath = wavPath,
                                             transcriptionEngine = sttEngine,
                                         )
                                         Toast.makeText(
                                             this@QuickCaptureActivity,
-                                            "Saved to ${saved.entry.bucket.displayName}",
+                                            "AI classified -> ${saved.entry.bucket.displayName}",
                                             Toast.LENGTH_SHORT,
                                         ).show()
                                         finish()
@@ -242,6 +250,7 @@ class QuickCaptureActivity : ComponentActivity() {
 
 @Composable
 private fun AssistantVoiceOverlaySheet(
+    app: ScatterMasterApp,
     source: CaptureSource,
     settings: AppSettings,
     prefillText: String?,
@@ -258,15 +267,20 @@ private fun AssistantVoiceOverlaySheet(
 ) {
     val palette = ScatterColors.palette
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var stage by remember {
         mutableStateOf(if (!prefillText.isNullOrBlank()) OverlayStage.REVIEW_5S else OverlayStage.RECORDING)
     }
     var editedText by remember { mutableStateOf(prefillText.orEmpty()) }
+    var rawTranscriptText by remember { mutableStateOf(prefillText.orEmpty()) }
+    var wasReworded by remember { mutableStateOf(false) }
     var activeSource by remember { mutableStateOf(source) }
     var activeDevice by remember { mutableStateOf<String?>(null) }
     var wavPath by remember { mutableStateOf<String?>(null) }
     var usedEngine by remember { mutableStateOf<String?>(if (!prefillText.isNullOrBlank()) "Wake Phrase + Prefill" else null) }
+    var explicitlyDiscarded by remember { mutableStateOf(false) }
+    var committedSave by remember { mutableStateOf(false) }
 
     var secondsRemaining by remember { mutableIntStateOf(5) }
     var progressFraction by remember { mutableFloatStateOf(1f) }
@@ -274,34 +288,87 @@ private fun AssistantVoiceOverlaySheet(
 
     val dictationHelper = remember {
         VoiceDictationHelper(context) { spoken, route, path, engine ->
-            editedText = spoken
+            rawTranscriptText = spoken
             activeDevice = route.deviceName
             if (route.isExternalHeadset && source == CaptureSource.VOICE_WAKE) {
                 activeSource = CaptureSource.EARBUD
             }
             wavPath = path
             usedEngine = engine
-            secondsRemaining = 5
-            progressFraction = 1f
-            timerPausedByUser = false
-            stage = OverlayStage.REVIEW_5S
+
+            if (settings.rewordingEnabled && spoken.trim().length >= 4) {
+                stage = OverlayStage.REWORDING
+                scope.launch {
+                    val result = app.rewordingEngine.polish(context, spoken, settings)
+                    editedText = result.polishedText
+                    wasReworded = result.wasReworded
+                    secondsRemaining = 5
+                    progressFraction = 1f
+                    timerPausedByUser = false
+                    stage = OverlayStage.REVIEW_5S
+                }
+            } else {
+                editedText = spoken
+                wasReworded = false
+                secondsRemaining = 5
+                progressFraction = 1f
+                timerPausedByUser = false
+                stage = OverlayStage.REVIEW_5S
+            }
         }
     }
     val dictationState by dictationHelper.state.collectAsState()
 
+    fun preserveActiveRecordingAndExit() {
+        if (explicitlyDiscarded || committedSave) {
+            onDismiss()
+            return
+        }
+        val preserved = dictationHelper.stopAndPreserveWavForBackground()
+        val activeWav = preserved?.wavFile ?: wavPath?.let(::File)?.takeIf { it.exists() && it.length() > 16_000L }
+        if (activeWav != null) {
+            app.submitBackgroundCloudAudioCapture(
+                wavFile = activeWav,
+                source = activeSource,
+                audioDeviceName = preserved?.route?.deviceName ?: activeDevice,
+                partialFallbackText = preserved?.partialFallback ?: editedText,
+            )
+            Toast.makeText(
+                context,
+                "Audio saved — running Cloud transcription & AI classification in background",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else if (preserved != null && preserved.partialFallback.isNotBlank()) {
+            onCommitSave(
+                preserved.partialFallback,
+                activeSource,
+                preserved.route.deviceName,
+                null,
+                "Saved Partial on Exit",
+            )
+            committedSave = true
+            return
+        }
+        onDismiss()
+    }
+
     LaunchedEffect(hasMicPermission, stage) {
-        if (prefillText.isNullOrBlank() && stage == OverlayStage.RECORDING && hasMicPermission && !dictationState.isListening && !dictationState.isTranscribing) {
+        if (prefillText.isNullOrBlank() &&
+            stage == OverlayStage.RECORDING &&
+            hasMicPermission &&
+            !dictationState.isListening &&
+            !dictationState.isTranscribing
+        ) {
             dictationHelper.startDictation(settings)
         }
     }
 
     LaunchedEffect(dictationState.isTranscribing) {
-        if (dictationState.isTranscribing) {
+        if (dictationState.isTranscribing && stage == OverlayStage.RECORDING) {
             stage = OverlayStage.TRANSCRIBING
         }
     }
 
-    // 5-second editable countdown: auto-saves & triggers AI cross-reference judgment if untouched
     LaunchedEffect(stage, timerPausedByUser) {
         if (stage == OverlayStage.REVIEW_5S && !timerPausedByUser) {
             val totalMs = 5000L
@@ -314,21 +381,37 @@ private fun AssistantVoiceOverlaySheet(
                 secondsRemaining = ((leftMs + 999L) / 1000L).toInt()
                 progressFraction = leftMs.toFloat() / totalMs.toFloat()
             }
-            if (stage == OverlayStage.REVIEW_5S && !timerPausedByUser) {
+            if (stage == OverlayStage.REVIEW_5S && !timerPausedByUser && !committedSave) {
                 val cleaned = editedText.trim()
                 if (cleaned.isNotEmpty()) {
+                    committedSave = true
                     stage = OverlayStage.SAVING
                     onCommitSave(cleaned, activeSource, activeDevice, wavPath, usedEngine)
                 } else {
                     wavPath?.let { File(it).delete() }
+                    explicitlyDiscarded = true
                     onDismiss()
                 }
             }
         }
     }
 
+    // Zero-loss safeguard when Android activity is dismissed externally (Back, scrim tap, swipe away)
     DisposableEffect(Unit) {
-        onDispose { dictationHelper.stopDictation(cancelOnly = true) }
+        onDispose {
+            if (!explicitlyDiscarded && !committedSave) {
+                val preserved = dictationHelper.stopAndPreserveWavForBackground()
+                val file = preserved?.wavFile ?: wavPath?.let(::File)?.takeIf { it.exists() && it.length() > 16_000L }
+                if (file != null) {
+                    app.submitBackgroundCloudAudioCapture(
+                        wavFile = file,
+                        source = activeSource,
+                        audioDeviceName = preserved?.route?.deviceName ?: activeDevice,
+                        partialFallbackText = preserved?.partialFallback ?: editedText,
+                    )
+                }
+            }
+        }
     }
 
     Surface(
@@ -336,9 +419,9 @@ private fun AssistantVoiceOverlaySheet(
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding(),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = palette.sheet,
-        border = BorderStroke(1.dp, palette.hairline),
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 6.dp,
     ) {
         Column(
             modifier = Modifier
@@ -361,7 +444,7 @@ private fun AssistantVoiceOverlaySheet(
                             .background(
                                 when (stage) {
                                     OverlayStage.RECORDING -> palette.ritualTeal
-                                    OverlayStage.TRANSCRIBING, OverlayStage.SAVING -> palette.indigo
+                                    OverlayStage.TRANSCRIBING, OverlayStage.REWORDING, OverlayStage.SAVING -> palette.indigo
                                     OverlayStage.REVIEW_5S -> palette.rewardBrass
                                 },
                             ),
@@ -369,22 +452,17 @@ private fun AssistantVoiceOverlaySheet(
                     Text(
                         text = when (stage) {
                             OverlayStage.RECORDING -> "ScatterMaster Listening"
-                            OverlayStage.TRANSCRIBING -> "Finalizing Transcript..."
+                            OverlayStage.TRANSCRIBING -> "Transcribing Captured WAV..."
+                            OverlayStage.REWORDING -> "Polishing Transcript..."
                             OverlayStage.REVIEW_5S -> "Review Thought (${secondsRemaining}s)"
-                            OverlayStage.SAVING -> "Running AI Judgment..."
+                            OverlayStage.SAVING -> "Cross-Referencing & Classifying..."
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                IconButton(
-                    onClick = {
-                        dictationHelper.stopDictation(cancelOnly = true)
-                        wavPath?.let { File(it).delete() }
-                        onDismiss()
-                    },
-                ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Discard capture", tint = palette.graphite)
+                IconButton(onClick = { preserveActiveRecordingAndExit() }) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close overlay (preserves audio)", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
 
@@ -392,18 +470,16 @@ private fun AssistantVoiceOverlaySheet(
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
                     onClick = onRequestMicPermission,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.indigo),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Rounded.Mic, contentDescription = null)
                     Text(" Grant Microphone Permission")
                 }
-            } else if (stage == OverlayStage.RECORDING || stage == OverlayStage.TRANSCRIBING) {
+            } else if (stage == OverlayStage.RECORDING || stage == OverlayStage.TRANSCRIBING || stage == OverlayStage.REWORDING) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(
-                    color = palette.canvas,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, if (stage == OverlayStage.RECORDING) palette.ritualTeal else palette.hairline),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
@@ -412,28 +488,32 @@ private fun AssistantVoiceOverlaySheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = if (dictationState.isExternalHeadset) Icons.Rounded.BluetoothAudio else Icons.Rounded.GraphicEq,
+                                imageVector = when {
+                                    stage == OverlayStage.REWORDING -> Icons.Rounded.AutoFixHigh
+                                    dictationState.isExternalHeadset -> Icons.Rounded.BluetoothAudio
+                                    else -> Icons.Rounded.GraphicEq
+                                },
                                 contentDescription = null,
-                                tint = palette.ritualTeal,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
                                 text = "${dictationState.activeDeviceName} · ${dictationState.engineLabel.ifBlank { source.displayName }}",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = palette.graphite,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = dictationState.partialText.ifBlank {
-                                if (stage == OverlayStage.TRANSCRIBING) {
-                                    "Processing captured WAV audio..."
-                                } else {
+                            text = when (stage) {
+                                OverlayStage.REWORDING -> "Fixing punctuation, spelling & context errors..."
+                                OverlayStage.TRANSCRIBING -> "Transcribing captured audio..."
+                                else -> dictationState.partialText.ifBlank {
                                     "Speak freely — stops ONLY when you tap Stop or say \"Stop Notepad\""
                                 }
                             },
                             style = MaterialTheme.typography.bodyLarge,
-                            color = if (dictationState.partialText.isBlank()) palette.graphite else palette.ink,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }
@@ -445,8 +525,7 @@ private fun AssistantVoiceOverlaySheet(
                             stage = OverlayStage.TRANSCRIBING
                             dictationHelper.stopAndTranscribe()
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.ritualTeal, contentColor = palette.sheet),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(Icons.Rounded.Stop, contentDescription = null)
@@ -457,22 +536,39 @@ private fun AssistantVoiceOverlaySheet(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = palette.indigo, strokeWidth = 2.5.dp)
+                        CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
                     }
                 }
             } else if (stage == OverlayStage.REVIEW_5S || stage == OverlayStage.SAVING) {
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = if (timerPausedByUser) {
-                        "Timer paused while editing · Tap Save now when ready"
-                    } else if (stage == OverlayStage.SAVING) {
-                        "Cross-referencing notes & classifying..."
-                    } else {
-                        "Edit any inaccuracies or tap Save now · Auto-saves in ${secondsRemaining}s"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (timerPausedByUser) palette.indigo else palette.graphite,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (timerPausedByUser) {
+                            "Paused while editing · Tap Save when ready"
+                        } else if (stage == OverlayStage.SAVING) {
+                            "Cross-referencing notes & classifying..."
+                        } else {
+                            "Auto-saves & AI classifies in ${secondsRemaining}s"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (wasReworded && rawTranscriptText.isNotBlank() && stage == OverlayStage.REVIEW_5S) {
+                        AssistChip(
+                            onClick = {
+                                editedText = rawTranscriptText
+                                wasReworded = false
+                                timerPausedByUser = true
+                            },
+                            label = { Text("Use raw", style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                        )
+                    }
+                }
                 if (!timerPausedByUser && stage == OverlayStage.REVIEW_5S) {
                     Spacer(modifier = Modifier.height(6.dp))
                     LinearProgressIndicator(
@@ -481,8 +577,6 @@ private fun AssistantVoiceOverlaySheet(
                             .fillMaxWidth()
                             .height(5.dp)
                             .clip(RoundedCornerShape(4.dp)),
-                        color = palette.rewardBrass,
-                        trackColor = palette.inset,
                     )
                 }
 
@@ -490,15 +584,15 @@ private fun AssistantVoiceOverlaySheet(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(palette.canvas, RoundedCornerShape(12.dp))
-                        .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.dp))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(14.dp))
                         .padding(14.dp),
                 ) {
                     if (editedText.isEmpty()) {
                         Text(
                             text = "No words recognized — type or tap DictateKeyboard to enter thought...",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = palette.graphite.copy(alpha = 0.7f),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         )
                     }
                     BasicTextField(
@@ -507,8 +601,8 @@ private fun AssistantVoiceOverlaySheet(
                             editedText = next
                             timerPausedByUser = true
                         },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.ink),
-                        cursorBrush = SolidColor(palette.indigo),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(92.dp),
@@ -523,17 +617,18 @@ private fun AssistantVoiceOverlaySheet(
                 ) {
                     TextButton(
                         onClick = {
+                            explicitlyDiscarded = true
                             wavPath?.let { File(it).delete() }
                             onDismiss()
                         },
                         enabled = stage != OverlayStage.SAVING,
                     ) {
-                        Text("Discard", color = palette.crimsonNote)
+                        Text("Discard", color = MaterialTheme.colorScheme.error)
                     }
                     if (!timerPausedByUser && stage == OverlayStage.REVIEW_5S) {
                         OutlinedButton(
                             onClick = { timerPausedByUser = true },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
                             Text(" Edit")
@@ -543,14 +638,14 @@ private fun AssistantVoiceOverlaySheet(
                     Button(
                         onClick = {
                             val clean = editedText.trim()
-                            if (clean.isNotEmpty() && stage != OverlayStage.SAVING) {
+                            if (clean.isNotEmpty() && stage != OverlayStage.SAVING && !committedSave) {
+                                committedSave = true
                                 stage = OverlayStage.SAVING
                                 onCommitSave(clean, activeSource, activeDevice, wavPath, usedEngine)
                             }
                         },
                         enabled = editedText.trim().isNotEmpty() && stage != OverlayStage.SAVING,
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.indigo, contentColor = palette.sheet),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(17.dp))
                         Text(" Save now")

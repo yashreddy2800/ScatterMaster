@@ -10,8 +10,11 @@ import com.scattermaster.app.ai.CloudAudioTranscriber
 import com.scattermaster.app.data.model.DetectedApiProvider
 import com.scattermaster.app.data.model.TranscriptionMode
 import com.scattermaster.app.data.prefs.AppSettings
+import com.scattermaster.app.stt.ActiveLiveSttSession
 import com.scattermaster.app.stt.LiveTranscriptCallbacks
 import com.scattermaster.app.stt.LocalModelCatalog
+import com.scattermaster.app.stt.LocalModelKind
+import com.scattermaster.app.stt.LocalModelManager
 import com.scattermaster.app.stt.LocalSpeechEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,10 +40,11 @@ data class DictationState(
 /**
  * Single-stream voice capture engine for ScatterMaster's "Hey Notepad" and Floating Bubble pop-up.
  *
- * - Never opens two microphones at once: a single `AudioWavRecorder` feeds full 16 kHz `.wav` disk saving
- *   AND live partial streaming (either Sherpa-ONNX OnlineRecognizer or Groq chunked live slices).
- * - Never auto-stops on silence pauses (`autoStopOnSilence = false`); stops ONLY when the user
- *   clicks Stop or says the hardcoded `"Stop Notepad"` command.
+ * - Supports Cloud Whisper (Groq/OpenAI/Gemini), Sherpa-ONNX (live & offline), Picovoice Cheetah 4.3.1,
+ *   and continuous auto-restarting Android Built-In SpeechRecognizer.
+ * - Never auto-stops on breathing pauses (`autoStopOnSilence = false`); stops ONLY when the user
+ *   clicks Stop or says `"Stop Notepad"`.
+ * - Preserves captured `.wav` audio safely when dismissed early for automatic background Cloud API STT.
  */
 class VoiceDictationHelper(
     private val context: Context,
@@ -57,8 +61,9 @@ class VoiceDictationHelper(
     private val wavRecorder = AudioWavRecorder(context)
     private val cloudTranscriber = CloudAudioTranscriber()
 
-    private var localLiveSession: LocalSpeechEngine.LiveStreamingSession? = null
+    private var localLiveSession: ActiveLiveSttSession? = null
     private var cloudLiveSession: CloudAudioTranscriber.CloudChunkedLiveSession? = null
+    private var nativeContinuousSession: NativeContinuousSession? = null
     private var fallbackRecognizer: SpeechRecognizer? = null
 
     private var activeRoute: AudioInputRoute = AudioInputRoute("Phone Mic", false)
@@ -96,11 +101,15 @@ class VoiceDictationHelper(
 
         val localInstalled = selectedLocalSpec != null &&
             app != null &&
-            com.scattermaster.app.stt.LocalModelManager(context).isInstalled(selectedLocalSpec)
+            LocalModelManager(context).isInstalled(selectedLocalSpec)
 
         val cloudReady = settings.transcriptionApiKey.isNotBlank()
 
         when {
+            settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA &&
+                selectedLocalSpec?.kind == LocalModelKind.NATIVE_SPEECH_RECOGNIZER -> {
+                startNativeContinuousMode(settings)
+            }
             settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA && localInstalled && selectedLocalSpec != null -> {
                 startSingleStreamWavWithEngine(
                     settings = settings,
@@ -124,15 +133,19 @@ class VoiceDictationHelper(
                 )
             }
             localInstalled && selectedLocalSpec != null -> {
-                startSingleStreamWavWithEngine(
-                    settings = settings,
-                    engineBadge = "${selectedLocalSpec.name} (Offline Fallback)",
-                    localSpec = selectedLocalSpec,
-                    useCloud = false,
-                )
+                if (selectedLocalSpec.kind == LocalModelKind.NATIVE_SPEECH_RECOGNIZER) {
+                    startNativeContinuousMode(settings)
+                } else {
+                    startSingleStreamWavWithEngine(
+                        settings = settings,
+                        engineBadge = "${selectedLocalSpec.name} (Offline Fallback)",
+                        localSpec = selectedLocalSpec,
+                        useCloud = false,
+                    )
+                }
             }
             else -> {
-                startNativeFallbackRecognizer(settings)
+                startNativeContinuousMode(settings)
             }
         }
     }
@@ -144,6 +157,13 @@ class VoiceDictationHelper(
         }
         cloudLiveSession?.close()
         cloudLiveSession = null
+
+        nativeContinuousSession?.let { native ->
+            nativeContinuousSession = null
+            native.stop()
+            cleanupAudioAndMusic()
+            return
+        }
 
         if (wavRecorder.isRecording) {
             val wavFile = wavRecorder.stop()
@@ -158,11 +178,49 @@ class VoiceDictationHelper(
         stopDictation(cancelOnly = false)
     }
 
+    /**
+     * Stops active recording and returns the preserved `.wav` + route + partial text so
+     * early closing / dismissal never discards recorded speech.
+     */
+    fun stopAndPreserveWavForBackground(): PreservedAudioResult? {
+        localLiveSession?.cancel()
+        localLiveSession = null
+        cloudLiveSession?.close()
+        cloudLiveSession = null
+
+        val nativeText = nativeContinuousSession?.let { session ->
+            nativeContinuousSession = null
+            session.stop()
+        }
+
+        val wav = if (wavRecorder.isRecording) wavRecorder.stop() else null
+        fallbackRecognizer?.destroy()
+        fallbackRecognizer = null
+        cleanupAudioAndMusic()
+        _state.value = _state.value.copy(isListening = false, isTranscribing = false, amplitude = 0)
+
+        if (wav != null && wav.exists() && wav.length() > 16_000L) {
+            val partial = settledSegments.toString().ifBlank { _state.value.partialText }.trim()
+            return PreservedAudioResult(
+                wavFile = wav,
+                route = activeRoute,
+                partialFallback = WakePhraseMatcher.stripTrailingStopPhrase(partial, activeSettings.stopPhrase),
+            )
+        }
+        wav?.delete()
+        if (!nativeText.isNullOrBlank()) {
+            return PreservedAudioResult(wavFile = null, route = activeRoute, partialFallback = nativeText)
+        }
+        return null
+    }
+
     fun stopDictation(cancelOnly: Boolean = true) {
         localLiveSession?.cancel()
         localLiveSession = null
         cloudLiveSession?.close()
         cloudLiveSession = null
+        nativeContinuousSession?.cancel()
+        nativeContinuousSession = null
         if (wavRecorder.isRecording) {
             if (cancelOnly) wavRecorder.cancel() else wavRecorder.stop()
         }
@@ -170,6 +228,46 @@ class VoiceDictationHelper(
         fallbackRecognizer = null
         cleanupAudioAndMusic()
         _state.value = _state.value.copy(isListening = false, amplitude = 0)
+    }
+
+    private fun startNativeContinuousMode(settings: AppSettings) {
+        scope.launch {
+            if (settings.pauseMusicOnCapture) delay(120L)
+            val route = audioRouting.activateVoiceRoute(settings.preferEarbudsMic)
+            activeRoute = route
+
+            val session = NativeContinuousSession(
+                context = context,
+                stopPhrase = settings.stopPhrase,
+                onLiveText = { live ->
+                    _state.value = _state.value.copy(partialText = live)
+                },
+                onStopRequestedByVoice = { cleaned ->
+                    cleanupAudioAndMusic()
+                    _state.value = _state.value.copy(isListening = false, partialText = "", amplitude = 0)
+                    onFinalTranscript(cleaned, route, null, "Android Continuous SpeechRecognizer")
+                },
+                onStoppedFinal = { finalText ->
+                    cleanupAudioAndMusic()
+                    _state.value = _state.value.copy(isListening = false, partialText = "", amplitude = 0)
+                    onFinalTranscript(finalText, route, null, "Android Continuous SpeechRecognizer")
+                },
+                onError = { msg ->
+                    cleanupAudioAndMusic()
+                    _state.value = _state.value.copy(isListening = false, amplitude = 0, errorMessage = msg)
+                },
+            )
+            nativeContinuousSession = session
+            _state.value = DictationState(
+                isListening = true,
+                isTranscribing = false,
+                partialText = "",
+                activeDeviceName = route.deviceName,
+                isExternalHeadset = route.isExternalHeadset,
+                engineLabel = "Android SpeechRecognizer (Continuous)",
+            )
+            session.start()
+        }
     }
 
     private fun startSingleStreamWavWithEngine(
@@ -189,7 +287,7 @@ class VoiceDictationHelper(
             var onChunkCallback: ((ByteArray, Int) -> Unit)? = null
 
             if (localSpec != null && localSpec.trueStreaming) {
-                val modelDir = com.scattermaster.app.stt.LocalModelManager(context).modelDir(localSpec.id)
+                val modelDir = LocalModelManager(context).modelDir(localSpec.id)
                 val liveSession = LocalSpeechEngine.startLiveSession(
                     spec = localSpec,
                     modelDir = modelDir,
@@ -213,6 +311,8 @@ class VoiceDictationHelper(
 
                         override fun onClosed() {}
                     },
+                    context = context,
+                    picovoiceAccessKey = settings.picovoiceAccessKey,
                 )
                 localLiveSession = liveSession
                 onChunkCallback = { pcm, len -> liveSession.sendPcm16(pcm, len) }
@@ -251,7 +351,7 @@ class VoiceDictationHelper(
             runCatching {
                 wavRecorder.start(
                     audioSource = source,
-                    autoStopOnSilence = false, // NEVER stop on pause; user taps Stop or says "Stop Notepad"
+                    autoStopOnSilence = false, // Stops ONLY on Stop click or "Stop Notepad"
                     maxDurationMs = 300_000L,
                     onAmplitude = { amp, _ ->
                         _state.value = _state.value.copy(amplitude = amp)
@@ -277,7 +377,7 @@ class VoiceDictationHelper(
                 )
             }.onFailure {
                 cleanupAudioAndMusic()
-                startNativeFallbackRecognizer(settings)
+                startNativeContinuousMode(settings)
             }
         }
     }
@@ -313,7 +413,7 @@ class VoiceDictationHelper(
             val selectedLocalSpec = LocalModelCatalog.CURATED_MODELS
                 .plus(com.scattermaster.app.stt.DynamicModelCatalogFetcher.loadCached(context))
                 .firstOrNull { it.id == settings.selectedLocalSttModelId }
-            val localMgr = com.scattermaster.app.stt.LocalModelManager(context)
+            val localMgr = LocalModelManager(context)
             val localInstalled = selectedLocalSpec != null && localMgr.isInstalled(selectedLocalSpec)
 
             if (settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA && localInstalled && selectedLocalSpec != null) {
@@ -323,7 +423,13 @@ class VoiceDictationHelper(
                     liveCandidate
                 } else {
                     runCatching {
-                        LocalSpeechEngine.transcribeWav(selectedLocalSpec, modelDir, wavFile)
+                        LocalSpeechEngine.transcribeWav(
+                            spec = selectedLocalSpec,
+                            modelDir = modelDir,
+                            wavFile = wavFile,
+                            context = context,
+                            picovoiceAccessKey = settings.picovoiceAccessKey,
+                        )
                     }.getOrElse { liveCandidate }
                 }
                 val finalClean = WakePhraseMatcher.stripTrailingStopPhrase(rawTranscript, settings.stopPhrase)
@@ -373,78 +479,6 @@ class VoiceDictationHelper(
         }
     }
 
-    private fun startNativeFallbackRecognizer(settings: AppSettings) {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            cleanupAudioAndMusic()
-            _state.value = _state.value.copy(
-                isListening = false,
-                errorMessage = "Configure Local Model or Cloud API Key in Setup -> Transcription Engine",
-            )
-            return
-        }
-
-        val route = audioRouting.activateVoiceRoute(settings.preferEarbudsMic)
-        activeRoute = route
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
-        fallbackRecognizer = recognizer
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
-
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: android.os.Bundle?) {
-                _state.value = DictationState(
-                    isListening = true,
-                    activeDeviceName = route.deviceName,
-                    isExternalHeadset = route.isExternalHeadset,
-                    engineLabel = "Android SpeechRecognizer Fallback",
-                )
-            }
-
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {
-                _state.value = _state.value.copy(amplitude = ((rmsdB + 2f) * 200f).toInt().coerceIn(0, 4000))
-            }
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: android.os.Bundle?) {
-                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                if (WakePhraseMatcher.containsStopPhrase(p, settings.stopPhrase)) {
-                    stopDictation(cancelOnly = false)
-                    val clean = WakePhraseMatcher.stripTrailingStopPhrase(p, settings.stopPhrase)
-                    onFinalTranscript(clean, route, null, "Android SpeechRecognizer Fallback")
-                } else if (p.isNotBlank()) {
-                    _state.value = _state.value.copy(partialText = p)
-                }
-            }
-
-            override fun onResults(results: android.os.Bundle?) {
-                cleanupAudioAndMusic()
-                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                val clean = WakePhraseMatcher.stripTrailingStopPhrase(text, settings.stopPhrase)
-                _state.value = _state.value.copy(isListening = false, partialText = "", amplitude = 0)
-                if (clean.isNotBlank()) {
-                    onFinalTranscript(clean, route, null, "Android SpeechRecognizer Fallback")
-                }
-            }
-
-            override fun onError(error: Int) {
-                cleanupAudioAndMusic()
-                _state.value = _state.value.copy(isListening = false, amplitude = 0, errorMessage = "Mic busy or unavailable ($error)")
-            }
-
-            override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
-        })
-
-        runCatching { recognizer.startListening(intent) }.onFailure { err ->
-            cleanupAudioAndMusic()
-            _state.value = _state.value.copy(isListening = false, errorMessage = err.message ?: "Unable to start speech recognizer")
-        }
-    }
-
     private fun joinLiveText(settled: String, current: String): String {
         val s = settled.trim()
         val c = current.trim()
@@ -459,4 +493,10 @@ class VoiceDictationHelper(
             musicFocus.releaseAndResumeIfNeeded(activeSettings.autoResumeMusicAfterCapture)
         }
     }
+
+    data class PreservedAudioResult(
+        val wavFile: File?,
+        val route: AudioInputRoute,
+        val partialFallback: String,
+    )
 }

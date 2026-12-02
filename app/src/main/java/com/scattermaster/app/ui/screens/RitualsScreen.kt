@@ -1,10 +1,8 @@
 package com.scattermaster.app.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,15 +24,20 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import com.scattermaster.app.data.model.DailyRitual
 import com.scattermaster.app.data.model.RitualCheckIn
 import com.scattermaster.app.data.model.RitualCheckStatus
+import com.scattermaster.app.ui.theme.MdSpacing
 import com.scattermaster.app.ui.theme.ScatterColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,28 +67,34 @@ fun RitualsScreen(
     onDeleteRitual: (String) -> Unit,
     onRecordCheckIn: (DailyRitual, RitualCheckStatus, String) -> Unit,
 ) {
-    val palette = ScatterColors.palette
+    val tokens = ScatterColors.tokens
     var showEndOfDayCheckIn by remember { mutableStateOf(false) }
     var showNewRitualDialog by remember { mutableStateOf(false) }
 
     val activeRituals = remember(rituals) { rituals.filter { it.isActive } }
     val checkInMap = remember(todayCheckIns) { todayCheckIns.associateBy { it.ritualId } }
     val followedCount = activeRituals.count { checkInMap[it.id]?.status == RitualCheckStatus.FOLLOWED }
+    val cardShape = RoundedCornerShape(tokens.cardRadius)
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 96.dp),
+            .background(MaterialTheme.colorScheme.surface),
+        contentPadding = PaddingValues(
+            start = tokens.screenHorizontal,
+            end = tokens.screenHorizontal,
+            top = MdSpacing.sm,
+            bottom = 96.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(tokens.listGap),
     ) {
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rituals_header", contentType = "header") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(tokens.cardPadding)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -94,30 +104,27 @@ fun RitualsScreen(
                             Text(
                                 text = "1% daily rituals",
                                 style = MaterialTheme.typography.headlineSmall,
-                                color = palette.ink,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = "$followedCount of ${activeRituals.size} followed today",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = palette.graphite,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
                             )
                         }
-                        IconButton(onClick = { showNewRitualDialog = true }) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Add ritual", tint = palette.indigo)
+                        FilledTonalButton(onClick = { showNewRitualDialog = true }) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text("Add")
                         }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
-
                     Button(
                         onClick = { showEndOfDayCheckIn = true },
                         enabled = activeRituals.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.ritualTeal,
-                            contentColor = palette.sheet,
-                        ),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(
@@ -130,48 +137,50 @@ fun RitualsScreen(
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(14.dp))
         }
 
         if (rituals.isEmpty()) {
-            item {
-                Surface(
-                    color = palette.sheet,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, palette.hairline),
+            item(key = "rituals_empty", contentType = "empty") {
+                Card(
+                    shape = cardShape,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
                         Text(
                             text = "No daily rituals yet",
                             style = MaterialTheme.typography.titleMedium,
-                            color = palette.ink,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "Promote any Daily Ritual thought from your stream, or add a small 1% habit directly.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = palette.graphite,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         TextButton(onClick = { showNewRitualDialog = true }) {
-                            Text("Create daily ritual", color = palette.ritualTeal)
+                            Text("Create daily ritual")
                         }
                     }
                 }
             }
         } else {
-            items(rituals, key = { it.id }) { ritual ->
+            items(
+                items = rituals,
+                key = { it.id },
+                contentType = { "ritual_card" },
+            ) { ritual ->
                 val todayCheck = checkInMap[ritual.id]
-                RitualRow(
+                RitualCard(
                     ritual = ritual,
                     todayStatus = todayCheck?.status,
                     todayNote = todayCheck?.reflectionNote.orEmpty(),
+                    cardShape = cardShape,
                     onQuickCheck = { status -> onRecordCheckIn(ritual, status, todayCheck?.reflectionNote.orEmpty()) },
                     onToggleActive = { onToggleActive(ritual) },
                     onDelete = { onDeleteRitual(ritual.id) },
                 )
-                HorizontalDivider(color = palette.hairline)
             }
         }
     }
@@ -179,7 +188,7 @@ fun RitualsScreen(
     if (showEndOfDayCheckIn) {
         ModalBottomSheet(
             onDismissRequest = { showEndOfDayCheckIn = false },
-            containerColor = palette.sheet,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             EndOfDayCheckInSheet(
                 rituals = activeRituals,
@@ -200,7 +209,7 @@ fun RitualsScreen(
     if (showNewRitualDialog) {
         ModalBottomSheet(
             onDismissRequest = { showNewRitualDialog = false },
-            containerColor = palette.sheet,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             NewRitualSheet(
                 onCreate = { title, cue ->
@@ -214,98 +223,95 @@ fun RitualsScreen(
 }
 
 @Composable
-private fun RitualRow(
+private fun RitualCard(
     ritual: DailyRitual,
     todayStatus: RitualCheckStatus?,
     todayNote: String,
+    cardShape: RoundedCornerShape,
     onQuickCheck: (RitualCheckStatus) -> Unit,
     onToggleActive: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val palette = ScatterColors.palette
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 14.dp),
+    val tokens = ScatterColors.tokens
+    Card(
+        shape = cardShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    color = palette.ritualTint,
-                    shape = RoundedCornerShape(5.dp),
+        Column(modifier = Modifier.padding(tokens.cardPadding)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = "${ritual.currentStreak}d streak",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
                     Text(
-                        text = "${ritual.currentStreak}d streak",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.ritualTeal,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
-                }
-                Text(
-                    text = ritual.cueWindow,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.graphite,
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = if (ritual.isActive) "Active" else "Paused",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.indigo,
-                    modifier = Modifier
-                        .clickable(onClick = onToggleActive)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-                IconButton(onClick = onDelete, modifier = Modifier.size(26.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Delete ritual",
-                        tint = palette.graphite.copy(alpha = 0.65f),
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = ritual.title,
-            style = MaterialTheme.typography.bodyLarge,
-            color = if (ritual.isActive) palette.ink else palette.graphite,
-        )
-        if (todayNote.isNotBlank()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Today's reflection: $todayNote",
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.graphite,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            RitualCheckStatus.entries.forEach { status ->
-                val selected = todayStatus == status
-                val accent = when (status) {
-                    RitualCheckStatus.FOLLOWED -> palette.ritualTeal
-                    RitualCheckStatus.PARTIAL -> palette.rewardBrass
-                    RitualCheckStatus.MISSED -> palette.crimsonNote
-                }
-                Surface(
-                    modifier = Modifier.clickable { onQuickCheck(status) },
-                    color = if (selected) accent else palette.sheet,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, if (selected) accent else palette.hairline),
-                ) {
-                    Text(
-                        text = status.label,
+                        text = ritual.cueWindow,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) palette.sheet else palette.graphite,
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onToggleActive,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = if (ritual.isActive) "Active" else "Paused",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete ritual",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = ritual.title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (ritual.isActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (todayNote.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Reflection: $todayNote",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                RitualCheckStatus.entries.forEachIndexed { idx, status ->
+                    SegmentedButton(
+                        selected = todayStatus == status,
+                        onClick = { onQuickCheck(status) },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = idx,
+                            count = RitualCheckStatus.entries.size,
+                        ),
+                        label = { Text(status.label, style = MaterialTheme.typography.labelMedium) },
                     )
                 }
             }
@@ -320,7 +326,6 @@ private fun EndOfDayCheckInSheet(
     onSaveAll: (Map<String, RitualCheckStatus>, Map<String, String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = ScatterColors.palette
     val selections = remember(rituals) {
         mutableStateMapOf<String, RitualCheckStatus>().apply {
             rituals.forEach { r ->
@@ -350,25 +355,24 @@ private fun EndOfDayCheckInSheet(
             Text(
                 text = "End-of-day ritual review",
                 style = MaterialTheme.typography.headlineSmall,
-                color = palette.ink,
+                color = MaterialTheme.colorScheme.onSurface,
             )
             IconButton(onClick = onDismiss) {
-                Icon(Icons.Rounded.Close, contentDescription = "Close check-in", tint = palette.graphite)
+                Icon(Icons.Rounded.Close, contentDescription = "Close check-in")
             }
         }
         Text(
-            text = "Confirm how today's 1% practices went. Followed rituals automatically advance linked Milestone Rewards.",
+            text = "Confirm today's 1% practices. Followed rituals automatically advance linked Milestone Rewards.",
             style = MaterialTheme.typography.bodyMedium,
-            color = palette.graphite,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(modifier = Modifier.height(14.dp))
 
         rituals.forEach { ritual ->
             val current = selections[ritual.id] ?: RitualCheckStatus.FOLLOWED
-            Surface(
-                color = palette.canvas,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp),
@@ -377,36 +381,21 @@ private fun EndOfDayCheckInSheet(
                     Text(
                         text = ritual.title,
                         style = MaterialTheme.typography.titleMedium,
-                        color = palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
                         text = ritual.cueWindow,
                         style = MaterialTheme.typography.labelMedium,
-                        color = palette.graphite,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         RitualCheckStatus.entries.forEach { status ->
-                            val selected = current == status
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { selections[ritual.id] = status },
-                                color = if (selected) palette.ritualTeal else palette.sheet,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, if (selected) palette.ritualTeal else palette.hairline),
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = status.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (selected) palette.sheet else palette.ink,
-                                    )
-                                }
-                            }
+                            FilterChip(
+                                selected = current == status,
+                                onClick = { selections[ritual.id] = status },
+                                label = { Text(status.label, style = MaterialTheme.typography.labelMedium) },
+                            )
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -423,13 +412,12 @@ private fun EndOfDayCheckInSheet(
 
         Button(
             onClick = { onSaveAll(selections, notes) },
-            colors = ButtonDefaults.buttonColors(containerColor = palette.indigo),
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.size(8.dp))
-            Text("Complete check-in", color = palette.sheet)
+            Text("Complete check-in")
         }
         Spacer(modifier = Modifier.height(20.dp))
     }
@@ -440,7 +428,6 @@ private fun NewRitualSheet(
     onCreate: (title: String, cue: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = ScatterColors.palette
     var title by remember { mutableStateOf("") }
     var cue by remember { mutableStateOf("") }
 
@@ -452,7 +439,7 @@ private fun NewRitualSheet(
         Text(
             text = "New 1% daily ritual",
             style = MaterialTheme.typography.headlineSmall,
-            color = palette.ink,
+            color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(modifier = Modifier.height(12.dp))
         OutlinedTextField(
@@ -475,16 +462,13 @@ private fun NewRitualSheet(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
-            OutlinedButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
+            OutlinedButton(onClick = onDismiss) { Text("Cancel") }
             Spacer(modifier = Modifier.size(8.dp))
             Button(
                 onClick = { onCreate(title, cue) },
                 enabled = title.trim().isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.ritualTeal),
             ) {
-                Text("Save ritual", color = palette.sheet)
+                Text("Save ritual")
             }
         }
         Spacer(modifier = Modifier.height(20.dp))

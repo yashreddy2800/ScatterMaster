@@ -1,5 +1,7 @@
 package com.scattermaster.app.stt
 
+import android.content.Context
+import ai.picovoice.cheetah.Cheetah
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -37,9 +39,15 @@ interface LiveTranscriptCallbacks {
     fun onClosed()
 }
 
+interface ActiveLiveSttSession {
+    fun sendPcm16(pcm16: ByteArray, len: Int)
+    fun finish()
+    fun cancel()
+}
+
 /**
- * Single-stream on-device speech-to-text engine backed by Sherpa-ONNX 1.13.3 + ONNX Runtime.
- * Supports both live true-streaming models (`OnlineRecognizer`) and offline/VAD-segmented models (`OfflineRecognizer`).
+ * Single-stream on-device speech-to-text engine backed by Sherpa-ONNX 1.13.3 + ONNX Runtime
+ * and Picovoice Cheetah 4.3.1 streaming `.pv` models.
  */
 object LocalSpeechEngine {
     private const val SAMPLE_RATE = 16_000
@@ -62,13 +70,49 @@ object LocalSpeechEngine {
         onlineCacheKey = null
     }
 
+    suspend fun verifyPicovoiceKey(
+        context: Context,
+        accessKey: String,
+        modelDir: File?,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val clean = accessKey.trim()
+        if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Enter Picovoice AccessKey first"))
+        val pvFile = modelDir?.let { File(it, LocalModelCatalog.CHEETAH_MODEL) }?.takeIf { it.exists() }
+        if (pvFile == null) {
+            return@withContext if (clean.length >= 20) {
+                Result.success("Format accepted — download any Cheetah .pv model to verify license initialization")
+            } else {
+                Result.failure(IllegalArgumentException("AccessKey looks too short"))
+            }
+        }
+        runCatching {
+            val cheetah = Cheetah.Builder()
+                .setAccessKey(clean)
+                .setModelPath(pvFile.absolutePath)
+                .setEnableAutomaticPunctuation(true)
+                .setEnableTextNormalization(true)
+                .build(context.applicationContext)
+            try {
+                "Verified Picovoice Cheetah ${cheetah.version} (frame=${cheetah.frameLength} @ ${cheetah.sampleRate}Hz)"
+            } finally {
+                runCatching { cheetah.delete() }
+            }
+        }
+    }
+
     suspend fun transcribeWav(
         spec: LocalModelSpec,
         modelDir: File,
         wavFile: File,
         language: String = "en",
         numThreads: Int = 2,
+        context: Context? = null,
+        picovoiceAccessKey: String = "",
     ): String = withContext(Dispatchers.Default) {
+        if (spec.kind == LocalModelKind.PICOVOICE_CHEETAH) {
+            val ctx = context ?: error("Context required for Picovoice Cheetah")
+            return@withContext transcribeWavWithCheetah(ctx, modelDir, wavFile, picovoiceAccessKey)
+        }
         val samples = decodeWav16kMono(wavFile)
         if (samples.isEmpty()) return@withContext ""
         if (spec.trueStreaming) {
@@ -78,19 +122,178 @@ object LocalSpeechEngine {
         }
     }
 
+    private fun transcribeWavWithCheetah(
+        context: Context,
+        modelDir: File,
+        wavFile: File,
+        accessKey: String,
+    ): String {
+        val key = accessKey.trim()
+        require(key.isNotEmpty()) { "Picovoice AccessKey missing" }
+        val pvFile = File(modelDir, LocalModelCatalog.CHEETAH_MODEL)
+        require(pvFile.exists()) { "Cheetah .pv model not downloaded" }
+        val pcmBytes = decodeWav16kPcm16Bytes(wavFile)
+        if (pcmBytes.size < 2) return ""
+        val cheetah = Cheetah.Builder()
+            .setAccessKey(key)
+            .setModelPath(pvFile.absolutePath)
+            .setEnableAutomaticPunctuation(true)
+            .setEnableTextNormalization(true)
+            .build(context.applicationContext)
+        return try {
+            val frameLen = cheetah.frameLength
+            val sb = StringBuilder()
+            val frame = ShortArray(frameLen)
+            val totalShorts = pcmBytes.size / 2
+            var idx = 0
+            while (idx + frameLen <= totalShorts) {
+                for (i in 0 until frameLen) {
+                    val bPos = (idx + i) * 2
+                    val lo = pcmBytes[bPos].toInt() and 0xFF
+                    val hi = pcmBytes[bPos + 1].toInt()
+                    frame[i] = ((hi shl 8) or lo).toShort()
+                }
+                val res = cheetah.process(frame)
+                if (res.transcript.isNotEmpty()) sb.append(res.transcript)
+                idx += frameLen
+            }
+            val flushed = cheetah.flush()
+            if (flushed.transcript.isNotEmpty()) sb.append(flushed.transcript)
+            sb.toString().trim()
+        } finally {
+            runCatching { cheetah.delete() }
+        }
+    }
+
     fun startLiveSession(
         spec: LocalModelSpec,
         modelDir: File,
         callbacks: LiveTranscriptCallbacks,
         numThreads: Int = 2,
-    ): LiveStreamingSession = LiveStreamingSession(spec, modelDir, callbacks, numThreads)
+        context: Context? = null,
+        picovoiceAccessKey: String = "",
+    ): ActiveLiveSttSession = when (spec.kind) {
+        LocalModelKind.PICOVOICE_CHEETAH -> CheetahLiveSession(
+            context = requireNotNull(context) { "Context required for Cheetah" },
+            modelDir = modelDir,
+            accessKey = picovoiceAccessKey,
+            callbacks = callbacks,
+        )
+        else -> LiveStreamingSession(spec, modelDir, callbacks, numThreads)
+    }
+
+    class CheetahLiveSession(
+        private val context: Context,
+        private val modelDir: File,
+        private val accessKey: String,
+        private val callbacks: LiveTranscriptCallbacks,
+    ) : ActiveLiveSttSession {
+        private val worker = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "ScatterCheetahLive").apply { isDaemon = true }
+        }
+        private var cheetah: Cheetah? = null
+        private var frameLen: Int = 512
+        private val pendingSamples = ArrayList<Short>(2048)
+        private val partialLine = StringBuilder()
+        @Volatile private var ended = false
+        @Volatile private var failed = false
+
+        init {
+            worker.execute {
+                runCatching {
+                    val clean = accessKey.trim()
+                    require(clean.isNotEmpty()) { "Picovoice AccessKey not set in Cloud/Local Setup" }
+                    val pvFile = File(modelDir, LocalModelCatalog.CHEETAH_MODEL)
+                    require(pvFile.exists()) { "Cheetah .pv model missing" }
+                    Cheetah.Builder()
+                        .setAccessKey(clean)
+                        .setModelPath(pvFile.absolutePath)
+                        .setEnableAutomaticPunctuation(true)
+                        .setEnableTextNormalization(true)
+                        .build(context.applicationContext)
+                }.onSuccess { instance ->
+                    cheetah = instance
+                    frameLen = instance.frameLength
+                }.onFailure { err ->
+                    failed = true
+                    callbacks.onError(err)
+                }
+            }
+        }
+
+        override fun sendPcm16(pcm16: ByteArray, len: Int) {
+            if (ended || failed) return
+            val count = len.coerceAtMost(pcm16.size) / 2
+            if (count <= 0) return
+            val chunk = ShortArray(count) { i ->
+                val lo = pcm16[i * 2].toInt() and 0xFF
+                val hi = pcm16[i * 2 + 1].toInt()
+                ((hi shl 8) or lo).toShort()
+            }
+            worker.execute {
+                val engine = cheetah ?: return@execute
+                if (ended || failed) return@execute
+                runCatching {
+                    for (s in chunk) pendingSamples.add(s)
+                    while (pendingSamples.size >= frameLen) {
+                        val frame = ShortArray(frameLen) { idx -> pendingSamples[idx] }
+                        pendingSamples.subList(0, frameLen).clear()
+                        val res = engine.process(frame)
+                        if (res.transcript.isNotEmpty()) {
+                            partialLine.append(res.transcript)
+                            callbacks.onPartial(partialLine.toString().trim())
+                        }
+                        if (res.isEndpoint && partialLine.isNotEmpty()) {
+                            val settled = partialLine.toString().trim()
+                            partialLine.clear()
+                            if (settled.isNotEmpty()) callbacks.onFinalSegment(settled)
+                        }
+                    }
+                }.onFailure { err ->
+                    failed = true
+                    callbacks.onError(err)
+                }
+            }
+        }
+
+        override fun finish() {
+            if (ended) return
+            ended = true
+            worker.execute {
+                val engine = cheetah
+                if (engine != null && !failed) {
+                    runCatching {
+                        val tail = engine.flush()
+                        if (tail.transcript.isNotEmpty()) partialLine.append(tail.transcript)
+                        val rest = partialLine.toString().trim()
+                        if (rest.isNotEmpty()) callbacks.onFinalSegment(rest)
+                    }.onFailure { callbacks.onError(it) }
+                }
+                runCatching { engine?.delete() }
+                cheetah = null
+                callbacks.onClosed()
+            }
+            worker.shutdown()
+        }
+
+        override fun cancel() {
+            if (ended) return
+            ended = true
+            worker.execute {
+                runCatching { cheetah?.delete() }
+                cheetah = null
+                callbacks.onClosed()
+            }
+            worker.shutdown()
+        }
+    }
 
     class LiveStreamingSession(
         private val spec: LocalModelSpec,
         private val modelDir: File,
         private val callbacks: LiveTranscriptCallbacks,
         private val numThreads: Int = 2,
-    ) {
+    ) : ActiveLiveSttSession {
         private val worker = Executors.newSingleThreadExecutor { r ->
             Thread(r, "ScatterLocalLiveStt").apply { isDaemon = true }
         }
@@ -116,7 +319,7 @@ object LocalSpeechEngine {
             }
         }
 
-        fun sendPcm16(pcm16: ByteArray, len: Int) {
+        override fun sendPcm16(pcm16: ByteArray, len: Int) {
             if (ended || failed) return
             if (pending.get() >= 60) return
             val samples = pcm16ToFloats(pcm16, len)
@@ -155,7 +358,7 @@ object LocalSpeechEngine {
             }
         }
 
-        fun finish() {
+        override fun finish() {
             if (ended) return
             ended = true
             worker.execute {
@@ -177,7 +380,7 @@ object LocalSpeechEngine {
             worker.shutdown()
         }
 
-        fun cancel() {
+        override fun cancel() {
             if (ended) return
             ended = true
             cancelled = true
@@ -460,13 +663,18 @@ object LocalSpeechEngine {
     }
 
     fun decodeWav16kMono(wavFile: File): FloatArray {
-        if (!wavFile.exists() || wavFile.length() <= 44L) return FloatArray(0)
-        val bytes = RandomAccessFile(wavFile, "r").use { raf ->
+        val bytes = decodeWav16kPcm16Bytes(wavFile)
+        if (bytes.isEmpty()) return FloatArray(0)
+        return pcm16ToFloats(bytes, bytes.size)
+    }
+
+    fun decodeWav16kPcm16Bytes(wavFile: File): ByteArray {
+        if (!wavFile.exists() || wavFile.length() <= 44L) return ByteArray(0)
+        return RandomAccessFile(wavFile, "r").use { raf ->
             val headerLen = 44
             val dataLen = (raf.length() - headerLen).toInt().coerceAtLeast(0)
             raf.seek(headerLen.toLong())
             ByteArray(dataLen).also { raf.readFully(it) }
         }
-        return pcm16ToFloats(bytes, bytes.size)
     }
 }

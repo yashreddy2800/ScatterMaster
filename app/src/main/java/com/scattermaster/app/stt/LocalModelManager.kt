@@ -63,9 +63,12 @@ class LocalModelManager(private val context: Context) {
     fun modelDir(modelId: String): File = File(modelsRoot(), modelId)
 
     fun isInstalled(spec: LocalModelSpec): Boolean {
+        if (spec.kind == LocalModelKind.NATIVE_SPEECH_RECOGNIZER) return true
         val dir = modelDir(spec.id)
         if (!dir.exists()) return false
         return when {
+            spec.kind == LocalModelKind.PICOVOICE_CHEETAH ->
+                File(dir, LocalModelCatalog.CHEETAH_MODEL).exists()
             spec.files.isNotEmpty() -> spec.files
                 .filter { it.destName != LocalModelCatalog.VAD }
                 .all { File(dir, it.destName).exists() }

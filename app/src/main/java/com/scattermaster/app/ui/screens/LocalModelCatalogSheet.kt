@@ -48,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.scattermaster.app.stt.LocalModelKind
 import com.scattermaster.app.stt.LocalModelSpec
 import com.scattermaster.app.stt.ModelInstallState
 import com.scattermaster.app.ui.theme.ScatterColors
@@ -352,12 +353,14 @@ fun LocalModelCatalogSheet(
                                         color = palette.ritualTeal,
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        IconButton(onClick = { onUninstall(spec) }) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = "Delete downloaded weights",
-                                                tint = palette.crimsonNote,
-                                            )
+                                        if (spec.kind != LocalModelKind.NATIVE_SPEECH_RECOGNIZER) {
+                                            IconButton(onClick = { onUninstall(spec) }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Delete downloaded weights",
+                                                    tint = palette.crimsonNote,
+                                                )
+                                            }
                                         }
                                         if (!isActive) {
                                             Button(

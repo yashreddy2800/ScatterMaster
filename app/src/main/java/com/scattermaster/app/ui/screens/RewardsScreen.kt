@@ -1,15 +1,12 @@
 package com.scattermaster.app.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,11 +22,14 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Redeem
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.scattermaster.app.data.model.DailyRitual
 import com.scattermaster.app.data.model.MilestoneReward
 import com.scattermaster.app.data.model.RewardStatus
+import com.scattermaster.app.ui.theme.MdSpacing
 import com.scattermaster.app.ui.theme.ScatterColors
 import java.time.Instant
 import java.time.ZoneId
@@ -66,30 +67,37 @@ fun RewardsScreen(
     onClaimReward: (MilestoneReward) -> Unit,
     onDeleteReward: (String) -> Unit,
 ) {
-    val palette = ScatterColors.palette
+    val tokens = ScatterColors.tokens
     var showNewRewardSheet by remember { mutableStateOf(false) }
 
     val readyCount = rewards.count { it.status == RewardStatus.READY_TO_CLAIM }
     val claimedCount = rewards.count { it.status == RewardStatus.CLAIMED }
     val ritualLookup = remember(rituals) { rituals.associateBy { it.id } }
+    val dateFormatter = remember { DateTimeFormatter.ofPattern("MMM d, HH:mm") }
+    val cardShape = RoundedCornerShape(tokens.cardRadius)
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 96.dp),
+            .background(MaterialTheme.colorScheme.surface),
+        contentPadding = PaddingValues(
+            start = tokens.screenHorizontal,
+            end = tokens.screenHorizontal,
+            top = MdSpacing.sm,
+            bottom = 96.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(tokens.listGap),
     ) {
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rewards_header", contentType = "header") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .padding(tokens.cardPadding),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -97,72 +105,68 @@ fun RewardsScreen(
                         Text(
                             text = "Milestone rewards",
                             style = MaterialTheme.typography.headlineSmall,
-                            color = palette.ink,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "$readyCount unlocked to claim · $claimedCount claimed",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = palette.graphite,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
                         )
                     }
                     Button(
                         onClick = { showNewRewardSheet = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.rewardBrass),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
-                        Icon(
-                            Icons.Rounded.Add,
-                            contentDescription = null,
-                            tint = palette.sheet,
-                            modifier = Modifier.size(16.dp),
-                        )
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(4.dp))
-                        Text("Add reward", color = palette.sheet, style = MaterialTheme.typography.labelMedium)
+                        Text("Add", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(14.dp))
         }
 
         if (rewards.isEmpty()) {
-            item {
-                Surface(
-                    color = palette.sheet,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, palette.hairline),
+            item(key = "rewards_empty", contentType = "empty") {
+                Card(
+                    shape = cardShape,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
                         Text(
                             text = "No milestone rewards defined",
                             style = MaterialTheme.typography.titleMedium,
-                            color = palette.ink,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Capture ideas for restorative treats or purchases and tie them to core milestones so they are earned, never impulsive.",
+                            text = "Capture ideas for restorative treats or purchases and tie them to core milestones so they are earned deliberately.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = palette.graphite,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         TextButton(onClick = { showNewRewardSheet = true }) {
-                            Text("Create milestone reward", color = palette.rewardBrass)
+                            Text("Create milestone reward")
                         }
                     }
                 }
             }
         } else {
-            items(rewards, key = { it.id }) { reward ->
+            items(
+                items = rewards,
+                key = { it.id },
+                contentType = { "reward_card" },
+            ) { reward ->
                 RewardCard(
                     reward = reward,
                     linkedRitualTitle = reward.linkedRitualId?.let { ritualLookup[it]?.title },
+                    dateFormatter = dateFormatter,
+                    cardShape = cardShape,
                     onIncrementStep = { onIncrementStep(reward) },
                     onClaim = { onClaimReward(reward) },
                     onDelete = { onDeleteReward(reward.id) },
                 )
-                HorizontalDivider(color = palette.hairline)
             }
         }
     }
@@ -170,7 +174,7 @@ fun RewardsScreen(
     if (showNewRewardSheet) {
         ModalBottomSheet(
             onDismissRequest = { showNewRewardSheet = false },
-            containerColor = palette.sheet,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             NewRewardSheet(
                 rituals = rituals,
@@ -188,144 +192,131 @@ fun RewardsScreen(
 private fun RewardCard(
     reward: MilestoneReward,
     linkedRitualTitle: String?,
+    dateFormatter: DateTimeFormatter,
+    cardShape: RoundedCornerShape,
     onIncrementStep: () -> Unit,
     onClaim: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val palette = ScatterColors.palette
-    val dateFormatter = remember { DateTimeFormatter.ofPattern("MMM d, HH:mm") }
-
-    val (statusColor, statusTint, statusIcon) = when (reward.status) {
-        RewardStatus.READY_TO_CLAIM -> Triple(palette.rewardBrass, palette.rewardTint, Icons.Rounded.Redeem)
-        RewardStatus.LOCKED -> Triple(palette.graphite, palette.inset, Icons.Rounded.Lock)
-        RewardStatus.CLAIMED -> Triple(palette.ritualTeal, palette.ritualTint, Icons.Rounded.Verified)
+    val tokens = ScatterColors.tokens
+    val (statusBg, statusFg, statusIcon) = when (reward.status) {
+        RewardStatus.READY_TO_CLAIM -> Triple(
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+            Icons.Rounded.Redeem,
+        )
+        RewardStatus.LOCKED -> Triple(
+            MaterialTheme.colorScheme.surfaceContainerHigh,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            Icons.Rounded.Lock,
+        )
+        RewardStatus.CLAIMED -> Triple(
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            Icons.Rounded.Verified,
+        )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 14.dp),
+    Card(
+        shape = cardShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                color = statusTint,
-                shape = RoundedCornerShape(6.dp),
+        Column(modifier = Modifier.padding(tokens.cardPadding)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(statusIcon, contentDescription = null, tint = statusColor, modifier = Modifier.size(13.dp))
-                    Text(
-                        text = reward.status.label,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = statusColor,
+                Surface(color = statusBg, shape = RoundedCornerShape(8.dp)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(statusIcon, contentDescription = null, tint = statusFg, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = reward.status.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = statusFg,
+                        )
+                    }
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Delete reward",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
-            IconButton(onClick = onDelete, modifier = Modifier.size(26.dp)) {
-                Icon(
-                    Icons.Rounded.DeleteOutline,
-                    contentDescription = "Delete reward",
-                    tint = palette.graphite.copy(alpha = 0.65f),
-                    modifier = Modifier.size(17.dp),
-                )
-            }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = reward.title,
-            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-            color = palette.ink,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "Core milestone: ${reward.milestoneTitle}",
-            style = MaterialTheme.typography.bodyMedium,
-            color = palette.graphite,
-        )
-        if (linkedRitualTitle != null) {
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Auto-advances on ritual: $linkedRitualTitle",
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.ritualTeal,
+                text = reward.title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
             )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(7.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(palette.inset),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(reward.progressFraction)
-                        .fillMaxHeight()
-                        .background(
-                            if (reward.status == RewardStatus.CLAIMED) palette.ritualTeal else palette.rewardBrass,
-                        ),
-                )
-            }
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "${reward.completedSteps}/${reward.targetSteps}",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.graphite,
+                text = "Core milestone: ${reward.milestoneTitle}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-        when (reward.status) {
-            RewardStatus.LOCKED -> {
-                OutlinedButton(
-                    onClick = onIncrementStep,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, palette.hairline),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "Log milestone step (+1)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.ink,
-                    )
-                }
-            }
-            RewardStatus.READY_TO_CLAIM -> {
-                Button(
-                    onClick = onClaim,
-                    colors = ButtonDefaults.buttonColors(containerColor = palette.rewardBrass),
-                    shape = RoundedCornerShape(8.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text(
-                        text = "Claim earned reward",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.sheet,
-                    )
-                }
-            }
-            RewardStatus.CLAIMED -> {
-                val claimedText = reward.claimedAtEpochMs?.let {
-                    "Claimed ${dateFormatter.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))}"
-                } ?: "Claimed"
+            if (linkedRitualTitle != null) {
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = claimedText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.ritualTeal,
+                    text = "Auto-advances on ritual: $linkedRitualTitle",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.secondary,
                 )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                LinearProgressIndicator(
+                    progress = { reward.progressFraction },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(7.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = if (reward.status == RewardStatus.CLAIMED) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                )
+                Text(
+                    text = "${reward.completedSteps}/${reward.targetSteps}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            when (reward.status) {
+                RewardStatus.LOCKED -> {
+                    FilledTonalButton(onClick = onIncrementStep) {
+                        Text("Log milestone step (+1)", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                RewardStatus.READY_TO_CLAIM -> {
+                    Button(onClick = onClaim) {
+                        Text("Claim earned reward", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                RewardStatus.CLAIMED -> {
+                    val claimedText = reward.claimedAtEpochMs?.let {
+                        "Claimed ${dateFormatter.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))}"
+                    } ?: "Claimed"
+                    Text(
+                        text = claimedText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
             }
         }
     }
@@ -337,7 +328,6 @@ private fun NewRewardSheet(
     onCreate: (title: String, milestone: String, targetSteps: Int, linkedRitualId: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val palette = ScatterColors.palette
     var title by remember { mutableStateOf("") }
     var milestone by remember { mutableStateOf("") }
     var targetSteps by remember { mutableIntStateOf(5) }
@@ -351,7 +341,7 @@ private fun NewRewardSheet(
         Text(
             text = "New milestone reward",
             style = MaterialTheme.typography.headlineSmall,
-            color = palette.ink,
+            color = MaterialTheme.colorScheme.onSurface,
         )
         Spacer(modifier = Modifier.height(12.dp))
         OutlinedTextField(
@@ -375,22 +365,14 @@ private fun NewRewardSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Milestone steps: $targetSteps", style = MaterialTheme.typography.bodyMedium, color = palette.ink)
+            Text("Milestone steps: $targetSteps", style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(1, 3, 5, 7).forEach { steps ->
-                    Surface(
-                        modifier = Modifier.clickable { targetSteps = steps },
-                        color = if (targetSteps == steps) palette.rewardBrass else palette.canvas,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, palette.hairline),
-                    ) {
-                        Text(
-                            text = "$steps",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (targetSteps == steps) palette.sheet else palette.ink,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
+                    FilterChip(
+                        selected = targetSteps == steps,
+                        onClick = { targetSteps = steps },
+                        label = { Text("$steps", style = MaterialTheme.typography.labelMedium) },
+                    )
                 }
             }
         }
@@ -400,7 +382,7 @@ private fun NewRewardSheet(
             Text(
                 text = "Optionally link to a Daily Ritual (auto-advances on check-in):",
                 style = MaterialTheme.typography.labelMedium,
-                color = palette.graphite,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(6.dp))
             rituals.take(3).forEach { ritual ->
@@ -412,15 +394,14 @@ private fun NewRewardSheet(
                         .clickable {
                             selectedRitualId = if (selected) null else ritual.id
                         },
-                    color = if (selected) palette.ritualTint else palette.canvas,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, if (selected) palette.ritualTeal else palette.hairline),
+                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(10.dp),
                 ) {
                     Text(
                         text = ritual.title,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.ink,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     )
                 }
             }
@@ -436,9 +417,8 @@ private fun NewRewardSheet(
             Button(
                 onClick = { onCreate(title, milestone, targetSteps, selectedRitualId) },
                 enabled = title.trim().isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.rewardBrass),
             ) {
-                Text("Save reward", color = palette.sheet)
+                Text("Save reward")
             }
         }
         Spacer(modifier = Modifier.height(20.dp))

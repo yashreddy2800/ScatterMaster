@@ -199,6 +199,26 @@ class CloudAiClient {
         }
     }
 
+    suspend fun completeText(
+        apiKey: String,
+        provider: DetectedApiProvider,
+        model: String,
+        systemPrompt: String,
+        userPrompt: String,
+    ): String = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        require(cleanKey.isNotEmpty()) { "AI API key missing" }
+        val resolvedProvider = if (provider != DetectedApiProvider.UNKNOWN) provider else DetectedApiProvider.detectForAi(cleanKey)
+        val cleanModel = model.trim().removePrefix("models/").ifBlank { pickDefaultModel(resolvedProvider, emptyList()) }
+
+        when (resolvedProvider) {
+            DetectedApiProvider.GEMINI -> callGeminiResponse(cleanKey, cleanModel, systemPrompt, userPrompt, jsonOnly = false)
+            DetectedApiProvider.GROQ, DetectedApiProvider.OPENAI, DetectedApiProvider.OPENROUTER ->
+                callOpenAiCompatibleResponse(resolvedProvider.baseUrl, cleanKey, cleanModel, systemPrompt, userPrompt, stripJson = false)
+            else -> error("Unsupported AI provider")
+        }
+    }
+
     suspend fun completeJson(
         apiKey: String,
         provider: DetectedApiProvider,
@@ -212,24 +232,28 @@ class CloudAiClient {
         val cleanModel = model.trim().removePrefix("models/").ifBlank { pickDefaultModel(resolvedProvider, emptyList()) }
 
         when (resolvedProvider) {
-            DetectedApiProvider.GEMINI -> callGeminiJson(cleanKey, cleanModel, systemPrompt, userPrompt)
+            DetectedApiProvider.GEMINI -> callGeminiResponse(cleanKey, cleanModel, systemPrompt, userPrompt, jsonOnly = true)
             DetectedApiProvider.GROQ, DetectedApiProvider.OPENAI, DetectedApiProvider.OPENROUTER ->
-                callOpenAiCompatibleJson(resolvedProvider.baseUrl, cleanKey, cleanModel, systemPrompt, userPrompt)
+                callOpenAiCompatibleResponse(resolvedProvider.baseUrl, cleanKey, cleanModel, systemPrompt, userPrompt, stripJson = true)
             else -> error("Unsupported AI provider")
         }
     }
 
-    private fun callGeminiJson(
+    private fun callGeminiResponse(
         apiKey: String,
         model: String,
         systemPrompt: String,
         userPrompt: String,
+        jsonOnly: Boolean,
     ): String {
         val combined = "$systemPrompt\n\n$userPrompt"
         val payload = json.encodeToString(
             GeminiGenReq(
                 contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = combined)))),
-                generationConfig = GeminiGenConfig(temperature = 0.1, responseMimeType = "application/json"),
+                generationConfig = GeminiGenConfig(
+                    temperature = 0.1,
+                    responseMimeType = if (jsonOnly) "application/json" else "text/plain",
+                ),
             ),
         )
         val request = Request.Builder()
@@ -248,16 +272,17 @@ class CloudAiClient {
                 .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
                 .joinToString("")
             if (text.isBlank()) error("Empty Gemini response")
-            return stripMarkdownJsonFences(text)
+            return if (jsonOnly) stripMarkdownJsonFences(text) else text.trim()
         }
     }
 
-    private fun callOpenAiCompatibleJson(
+    private fun callOpenAiCompatibleResponse(
         baseUrl: String,
         apiKey: String,
         model: String,
         systemPrompt: String,
         userPrompt: String,
+        stripJson: Boolean,
     ): String {
         val payload = json.encodeToString(
             OpenAiChatReq(
@@ -284,16 +309,16 @@ class CloudAiClient {
                 ?.trim()
                 .orEmpty()
             if (content.isBlank()) error("Empty AI response")
-            return stripMarkdownJsonFences(content)
+            return if (stripJson) stripMarkdownJsonFences(content) else content.trim()
         }
     }
 
     private fun pickDefaultModel(provider: DetectedApiProvider, available: List<String>): String {
         val preferred = when (provider) {
-            DetectedApiProvider.GROQ -> listOf("openai/gpt-oss-120b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b")
-            DetectedApiProvider.GEMINI -> listOf("gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash")
+            DetectedApiProvider.GROQ -> listOf("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+            DetectedApiProvider.GEMINI -> listOf("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash")
             DetectedApiProvider.OPENAI -> listOf("gpt-4.1-mini", "gpt-4o-mini")
-            DetectedApiProvider.OPENROUTER -> listOf("google/gemini-2.5-flash", "openai/gpt-4o-mini")
+            DetectedApiProvider.OPENROUTER -> listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemini-2.0-flash-exp:free")
             DetectedApiProvider.UNKNOWN -> emptyList()
         }
         return preferred.firstOrNull { p -> available.any { it.equals(p, ignoreCase = true) } }

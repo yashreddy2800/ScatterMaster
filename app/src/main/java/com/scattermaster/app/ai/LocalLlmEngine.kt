@@ -315,6 +315,44 @@ object LocalLlmEngine {
         }
     }
 
+    suspend fun completeRawText(
+        context: Context,
+        preference: LocalLlmRuntimePreference,
+        modelId: String,
+        prompt: String,
+    ): String = withContext(Dispatchers.IO) {
+        when (preference) {
+            LocalLlmRuntimePreference.SYSTEM_GEMINI_NANO -> {
+                val gm = Generation.getClient()
+                try {
+                    val status = gm.checkStatus()
+                    if (status != FeatureStatus.AVAILABLE) error("Gemini Nano not ready")
+                    val req = generateContentRequest(TextPart(prompt)) {
+                        temperature = 0.1f
+                        maxOutputTokens = 400
+                    }
+                    val resp = gm.generateContent(req)
+                    val text = resp.candidates.firstOrNull()?.text.orEmpty().trim()
+                    if (text.isBlank()) error("Empty Gemini Nano response")
+                    text
+                } finally {
+                    gm.close()
+                }
+            }
+            LocalLlmRuntimePreference.LITERT_LM_ON_DEMAND -> {
+                val spec = CURATED_LLM_CATALOG.firstOrNull { it.id == modelId } ?: CURATED_LLM_CATALOG.first()
+                val file = modelFile(context, spec)
+                if (!file.exists()) error("Local LLM ${spec.name} not downloaded")
+                completeWithLiteRtLm(
+                    context = context,
+                    modelFile = file,
+                    systemPrompt = "You are a helpful text copy-editor.",
+                    userPrompt = prompt,
+                ).trim()
+            }
+        }
+    }
+
     suspend fun completeClassificationJson(
         context: Context,
         preference: LocalLlmRuntimePreference,

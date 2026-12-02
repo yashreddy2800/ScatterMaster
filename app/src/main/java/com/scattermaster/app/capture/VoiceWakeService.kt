@@ -1,5 +1,6 @@
 package com.scattermaster.app.capture
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,6 +9,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.media.session.MediaSession
@@ -31,11 +34,18 @@ import com.scattermaster.app.R
 import com.scattermaster.app.ScatterMasterApp
 import com.scattermaster.app.ai.CloudAudioTranscriber
 import com.scattermaster.app.data.model.CaptureSource
+import com.scattermaster.app.data.model.TranscriptionMode
+import com.scattermaster.app.data.model.WakeListenMode
+import com.scattermaster.app.data.prefs.AppSettings
+import com.scattermaster.app.stt.LocalModelCatalog
+import com.scattermaster.app.stt.LocalModelKind
+import com.scattermaster.app.stt.LocalModelManager
+import com.scattermaster.app.stt.LocalSpeechEngine
+import com.scattermaster.app.stt.SherpaKwsInstaller
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +56,7 @@ enum class VoiceWakeMode {
     STOPPED,
     LISTENING_FOR_WAKE,
     CAPTURING_THOUGHT,
+    PAUSED_WAITING_BT_OR_SCREEN,
     UNAVAILABLE,
 }
 
@@ -56,6 +67,8 @@ data class VoiceWakeUiState(
     val lastHeardSnippet: String = "",
     val lastSavedSummary: String = "",
     val statusMessage: String = "Hands-free voice wake is off",
+    val timedSessionMinutesLeft: Int = 0,
+    val kwsModelReady: Boolean = false,
 )
 
 object VoiceWakeStateBus {
@@ -68,11 +81,10 @@ object VoiceWakeStateBus {
 }
 
 /**
- * Hands-free wake-phrase and cloud-first capture foreground service:
- * - Resilient "Hey Notepad" wake detection (fuzzy variants + far-field VOICE_RECOGNITION + earbud SCO/BLE)
- * - Automatic music pause on capture start and clean playback resume on completion
- * - Records raw 16 kHz mono WAV audio and sends to CloudAudioTranscriber (Gemini 3 primary),
- *   retaining native Android SpeechRecognizer as offline/no-key fallback
+ * Battery-safe hands-free wake service supporting lock-screen `"Hey Notepad"` / `"Hey Notebook"`
+ * via Sherpa-ONNX offline KeywordSpotter (`TIMED_SESSION`, `BLUETOOTH_CONNECTED`, `ALWAYS_ARMED`,
+ * or `SCREEN_ON_ONLY`), headless locked-screen WAV capture -> STT -> AI Rewording -> Cross-Ref AI Save,
+ * and automatic music pause/resume.
  */
 class VoiceWakeService : Service() {
 
@@ -82,52 +94,99 @@ class VoiceWakeService : Service() {
     private lateinit var audioRouting: AudioRoutingHelper
     private lateinit var musicFocus: MusicFocusController
     private lateinit var wavRecorder: AudioWavRecorder
+    private lateinit var kwsInstaller: SherpaKwsInstaller
     private val cloudTranscriber = CloudAudioTranscriber()
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var kwsEngine: SherpaKwsWakeEngine? = null
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var audioManager: AudioManager? = null
 
     private var isServiceRunning = false
     private var isCapturingDictation = false
     private var isListeningCycleActive = false
 
+    private val app: ScatterMasterApp
+        get() = application as ScatterMasterApp
+
+    private val timedTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isServiceRunning) return
+            val s = app.settingsStore.settings.value
+            if (s.wakeListenMode == WakeListenMode.TIMED_SESSION && s.timedWakeEndsAtEpochMs > 0L) {
+                val remainingMs = s.timedWakeEndsAtEpochMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    app.settingsStore.update { it.copy(timedWakeEndsAtEpochMs = 0L) }
+                    stopSelfCompletely()
+                    return
+                }
+                val minsLeft = ((remainingMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                VoiceWakeStateBus.update { it.copy(timedSessionMinutesLeft = minsLeft) }
+                updateServiceNotificationForState()
+                mainHandler.postDelayed(this, 30_000L)
+            }
+        }
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (!isServiceRunning) return
+            val mode = app.settingsStore.settings.value.wakeListenMode
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    if (!isCapturingDictation) {
-                        mainHandler.post {
-                            speechRecognizer?.destroy()
-                            speechRecognizer = null
-                            isListeningCycleActive = false
-                            VoiceWakeStateBus.update {
-                                it.copy(
-                                    mode = VoiceWakeMode.STOPPED,
-                                    statusMessage = "Paused while screen off (tap floating bubble when lit)",
-                                )
-                            }
+                    if (mode == WakeListenMode.SCREEN_ON_ONLY && !isCapturingDictation) {
+                        stopWakeDetectors()
+                        VoiceWakeStateBus.update {
+                            it.copy(
+                                mode = VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN,
+                                statusMessage = "Paused while screen off (Screen-On mode)",
+                            )
                         }
                     }
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    if (!isCapturingDictation && !isListeningCycleActive) {
-                        scheduleWakeRestart(delayMs = 200L)
+                    if (!isCapturingDictation && !isListeningCycleActive && kwsEngine == null) {
+                        scheduleWakeRestart(220L)
                     }
                 }
             }
         }
     }
 
-    private val app: ScatterMasterApp
-        get() = application as ScatterMasterApp
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (isServiceRunning && app.settingsStore.settings.value.wakeListenMode == WakeListenMode.BLUETOOTH_CONNECTED) {
+                scheduleWakeRestart(300L)
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (isServiceRunning && app.settingsStore.settings.value.wakeListenMode == WakeListenMode.BLUETOOTH_CONNECTED) {
+                val route = audioRouting.detectPreferredInput(true)
+                if (!route.isExternalHeadset && !isCapturingDictation) {
+                    stopWakeDetectors()
+                    VoiceWakeStateBus.update {
+                        it.copy(
+                            mode = VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN,
+                            activeAudioRoute = route.deviceName,
+                            isExternalHeadset = false,
+                            statusMessage = "Waiting for Bluetooth earbuds to connect (0% mic drain)",
+                        )
+                    }
+                    updateServiceNotificationForState()
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         audioRouting = AudioRoutingHelper(this)
         musicFocus = MusicFocusController(this)
         wavRecorder = AudioWavRecorder(this)
+        kwsInstaller = SherpaKwsInstaller(this)
+        audioManager = getSystemService(AudioManager::class.java)
         setupMediaSession()
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -135,6 +194,7 @@ class VoiceWakeService : Service() {
             addAction(Intent.ACTION_USER_PRESENT)
         }
         registerReceiver(screenReceiver, filter)
+        audioManager?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -144,36 +204,80 @@ class VoiceWakeService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TRIGGER_CAPTURE_NOW -> {
+                isServiceRunning = true
+                _isRunning.value = true
                 ensureForeground()
                 triggerDictationWindow(fromEarbudButton = false)
                 return START_STICKY
             }
+            ACTION_START_TIMED -> {
+                val minutes = intent.getIntExtra(
+                    EXTRA_DURATION_MINUTES,
+                    app.settingsStore.settings.value.timedWakeDurationMinutes,
+                ).coerceIn(10, 180)
+                val endsAt = System.currentTimeMillis() + minutes * 60_000L
+                app.settingsStore.update {
+                    it.copy(
+                        voiceWakeEnabled = true,
+                        wakeListenMode = WakeListenMode.TIMED_SESSION,
+                        timedWakeDurationMinutes = minutes,
+                        timedWakeEndsAtEpochMs = endsAt,
+                    )
+                }
+            }
         }
 
         isServiceRunning = true
+        _isRunning.value = true
         ensureForeground()
         refreshWakeLock()
+        mainHandler.removeCallbacks(timedTickRunnable)
+        mainHandler.post(timedTickRunnable)
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            VoiceWakeStateBus.update {
-                it.copy(
-                    mode = VoiceWakeMode.UNAVAILABLE,
-                    statusMessage = "Wake SpeechRecognizer unavailable; earbud button and Quick Notepad remain active.",
-                )
+        serviceScope.launch {
+            if (!kwsInstaller.isInstalled()) {
+                VoiceWakeStateBus.update {
+                    it.copy(
+                        kwsModelReady = false,
+                        statusMessage = "Downloading 15 MB lock-screen KWS wake model...",
+                    )
+                }
+                kwsInstaller.installIfNeeded()
             }
-            return START_STICKY
+            val kwsOk = kwsInstaller.isInstalled()
+            VoiceWakeStateBus.update { it.copy(kwsModelReady = kwsOk) }
+            mainHandler.post { startWakeListeningLoop() }
         }
-
-        startWakeListeningLoop()
         return START_STICKY
     }
 
     private fun ensureForeground() {
-        val notification = buildServiceNotification(
-            title = "Listening for \"${app.settingsStore.settings.value.wakePhrase}\"",
-            subtitle = "Pauses music automatically and saves raw WAV audio",
+        startForeground(NOTIFICATION_ID, buildCurrentNotification())
+    }
+
+    private fun buildCurrentNotification(): Notification {
+        val s = app.settingsStore.settings.value
+        val subtitle = when (s.wakeListenMode) {
+            WakeListenMode.TIMED_SESSION -> {
+                val mins = if (s.timedWakeEndsAtEpochMs > System.currentTimeMillis()) {
+                    ((s.timedWakeEndsAtEpochMs - System.currentTimeMillis() + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                } else {
+                    s.timedWakeDurationMinutes
+                }
+                "Timed lock-screen session · ~${mins}m left"
+            }
+            WakeListenMode.BLUETOOTH_CONNECTED -> "Auto-arms on Bluetooth earbuds · 0% idle drain"
+            WakeListenMode.ALWAYS_ARMED -> "24/7 lock-screen KWS active · Auto-resumes music"
+            WakeListenMode.SCREEN_ON_ONLY -> "Screen-on only · Pauses when locked"
+        }
+        return buildServiceNotification(
+            title = "Say \"Hey Notepad\" or \"Hey Notebook\"",
+            subtitle = subtitle,
         )
-        startForeground(NOTIFICATION_ID, notification)
+    }
+
+    private fun updateServiceNotificationForState() {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildCurrentNotification())
     }
 
     private fun setupMediaSession() {
@@ -209,51 +313,133 @@ class VoiceWakeService : Service() {
     }
 
     private fun refreshWakeLock() {
-        val keepAwake = app.settingsStore.settings.value.keepCpuAwakeForVoice
-        if (keepAwake && wakeLock == null) {
+        val s = app.settingsStore.settings.value
+        val needsLockScreenWake = when (s.wakeListenMode) {
+            WakeListenMode.TIMED_SESSION -> true
+            WakeListenMode.ALWAYS_ARMED -> true
+            WakeListenMode.BLUETOOTH_CONNECTED -> audioRouting.detectPreferredInput(true).isExternalHeadset
+            WakeListenMode.SCREEN_ON_ONLY -> s.keepCpuAwakeForVoice
+        }
+
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+
+        if (needsLockScreenWake) {
             val pm = getSystemService(PowerManager::class.java)
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScatterMaster::VoiceWake")?.apply {
-                acquire(6 * 60 * 60 * 1000L)
+            val holdMs = if (s.wakeListenMode == WakeListenMode.TIMED_SESSION) {
+                ((s.timedWakeDurationMinutes + 5) * 60_000L).coerceAtMost(4 * 60 * 60_000L)
+            } else {
+                6 * 60 * 60_000L
             }
-        } else if (!keepAwake) {
-            wakeLock?.let { if (it.isHeld) it.release() }
-            wakeLock = null
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScatterMaster::LockScreenWake")?.apply {
+                acquire(holdMs)
+            }
         }
     }
 
     private fun startWakeListeningLoop() {
-        if (!isServiceRunning || isCapturingDictation || isListeningCycleActive) return
+        if (!isServiceRunning || isCapturingDictation || isListeningCycleActive || kwsEngine?.isRunning() == true) return
+
+        val settings = app.settingsStore.settings.value
         val pm = getSystemService(PowerManager::class.java)
-        if (pm != null && !pm.isInteractive) {
-            VoiceWakeStateBus.update {
-                it.copy(
-                    mode = VoiceWakeMode.STOPPED,
-                    statusMessage = "Waiting for screen-on to listen for \"${app.settingsStore.settings.value.wakePhrase}\"",
-                )
+        val route = audioRouting.detectPreferredInput(settings.preferEarbudsMic)
+
+        when (settings.wakeListenMode) {
+            WakeListenMode.SCREEN_ON_ONLY -> {
+                if (pm != null && !pm.isInteractive) {
+                    VoiceWakeStateBus.update {
+                        it.copy(
+                            mode = VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN,
+                            statusMessage = "Paused while screen off (Screen-On Only mode)",
+                        )
+                    }
+                    return
+                }
             }
-            return
+            WakeListenMode.BLUETOOTH_CONNECTED -> {
+                if (!route.isExternalHeadset) {
+                    VoiceWakeStateBus.update {
+                        it.copy(
+                            mode = VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN,
+                            activeAudioRoute = route.deviceName,
+                            isExternalHeadset = false,
+                            statusMessage = "Waiting for Bluetooth earbuds to connect (0% idle drain)",
+                        )
+                    }
+                    updateServiceNotificationForState()
+                    return
+                }
+            }
+            WakeListenMode.TIMED_SESSION -> {
+                if (settings.timedWakeEndsAtEpochMs in 1..System.currentTimeMillis()) {
+                    app.settingsStore.update { it.copy(timedWakeEndsAtEpochMs = 0L) }
+                    stopSelfCompletely()
+                    return
+                }
+            }
+            WakeListenMode.ALWAYS_ARMED -> Unit
         }
-        mainHandler.post {
-            if (!isServiceRunning || isCapturingDictation) return@post
-            val settings = app.settingsStore.settings.value
-            val route = audioRouting.detectPreferredInput(settings.preferEarbudsMic)
+
+        if (kwsInstaller.isInstalled()) {
+            launchKwsEngine(settings, route)
+        } else if (pm == null || pm.isInteractive) {
+            mainHandler.post { launchFallbackWakeRecognizer(settings, route) }
+        } else {
             VoiceWakeStateBus.update {
                 it.copy(
-                    mode = VoiceWakeMode.LISTENING_FOR_WAKE,
-                    activeAudioRoute = route.deviceName,
-                    isExternalHeadset = route.isExternalHeadset,
-                    statusMessage = "Listening for \"${settings.wakePhrase}\" via ${route.deviceName}",
+                    mode = VoiceWakeMode.UNAVAILABLE,
+                    statusMessage = "Install the 15 MB KWS model in Wake Settings to listen on lock screen.",
                 )
             }
-            launchWakeRecognizer()
         }
     }
 
-    private fun launchWakeRecognizer() {
+    private fun launchKwsEngine(settings: AppSettings, route: AudioInputRoute) {
+        stopWakeDetectors()
+        refreshWakeLock()
+        val phrases = listOf(settings.wakePhrase, "hey notepad", "hey notebook").distinct()
+        VoiceWakeStateBus.update {
+            it.copy(
+                mode = VoiceWakeMode.LISTENING_FOR_WAKE,
+                activeAudioRoute = route.deviceName,
+                isExternalHeadset = route.isExternalHeadset,
+                kwsModelReady = true,
+                statusMessage = "Lock-screen KWS listening for \"Hey Notepad\" / \"Hey Notebook\" via ${route.deviceName}",
+            )
+        }
+        val engine = SherpaKwsWakeEngine(
+            modelDir = kwsInstaller.modelDir(),
+            phrases = phrases,
+            onWakeDetected = { matched ->
+                VoiceWakeStateBus.update { it.copy(lastHeardSnippet = matched) }
+                triggerDictationWindow(fromEarbudButton = false)
+            },
+            onEngineError = { err ->
+                VoiceWakeStateBus.update {
+                    it.copy(mode = VoiceWakeMode.UNAVAILABLE, statusMessage = "KWS error: $err")
+                }
+                scheduleWakeRestart(2000L)
+            },
+        )
+        kwsEngine = engine
+        engine.start()
+    }
+
+    private fun launchFallbackWakeRecognizer(settings: AppSettings, route: AudioInputRoute) {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
         speechRecognizer?.destroy()
         val recognizer = createBestSpeechRecognizer()
         speechRecognizer = recognizer
         isListeningCycleActive = true
+
+        VoiceWakeStateBus.update {
+            it.copy(
+                mode = VoiceWakeMode.LISTENING_FOR_WAKE,
+                activeAudioRoute = route.deviceName,
+                isExternalHeadset = route.isExternalHeadset,
+                statusMessage = "Screen-on listening for \"${settings.wakePhrase}\" (${route.deviceName})",
+            )
+        }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -273,9 +459,7 @@ class VoiceWakeService : Service() {
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 if (partial.isBlank()) return
                 VoiceWakeStateBus.update { it.copy(lastHeardSnippet = partial) }
-
-                val wakePhrase = app.settingsStore.settings.value.wakePhrase
-                val match = WakePhraseMatcher.match(partial, wakePhrase)
+                val match = WakePhraseMatcher.match(partial, settings.wakePhrase)
                 if (match.matched && match.trailingThought.isBlank()) {
                     triggerDictationWindow(fromEarbudButton = false)
                 }
@@ -284,42 +468,24 @@ class VoiceWakeService : Service() {
             override fun onResults(results: Bundle?) {
                 isListeningCycleActive = false
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                if (spoken.isNotEmpty()) {
-                    VoiceWakeStateBus.update { it.copy(lastHeardSnippet = spoken) }
-                }
-
-                val wakePhrase = app.settingsStore.settings.value.wakePhrase
-                val match = WakePhraseMatcher.match(spoken, wakePhrase)
+                if (spoken.isNotEmpty()) VoiceWakeStateBus.update { it.copy(lastHeardSnippet = spoken) }
+                val match = WakePhraseMatcher.match(spoken, settings.wakePhrase)
                 if (match.matched) {
                     if (match.trailingThought.isNotBlank()) {
                         playConfirmationFeedback()
-                        mainHandler.post {
-                            speechRecognizer?.destroy()
-                            speechRecognizer = null
-                            isListeningCycleActive = false
-                            val launchIntent = QuickCaptureActivity.createIntent(
-                                this@VoiceWakeService,
-                                source = CaptureSource.VOICE_WAKE,
-                                startVoiceImmediately = false,
-                                prefillText = match.trailingThought,
-                            ).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                            }
-                            startActivity(launchIntent)
-                            scheduleWakeRestart(delayMs = 6000L)
-                        }
+                        openQuickCaptureOverlay(fromEarbudButton = false, prefill = match.trailingThought)
                     } else {
                         triggerDictationWindow(fromEarbudButton = false)
                     }
                 } else {
-                    scheduleWakeRestart(delayMs = 220L)
+                    scheduleWakeRestart(220L)
                 }
             }
 
             override fun onError(error: Int) {
                 isListeningCycleActive = false
                 val backoff = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1100L else 400L
-                scheduleWakeRestart(delayMs = backoff)
+                scheduleWakeRestart(backoff)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -327,144 +493,152 @@ class VoiceWakeService : Service() {
 
         runCatching { recognizer.startListening(intent) }.onFailure {
             isListeningCycleActive = false
-            scheduleWakeRestart(delayMs = 1500L)
+            scheduleWakeRestart(1500L)
         }
     }
 
     private fun triggerDictationWindow(fromEarbudButton: Boolean) {
         mainHandler.post {
             if (!isServiceRunning) isServiceRunning = true
-            isCapturingDictation = false
-            speechRecognizer?.destroy()
-            speechRecognizer = null
-            isListeningCycleActive = false
-
+            stopWakeDetectors()
             playConfirmationFeedback()
-            openQuickCaptureOverlay(fromEarbudButton)
+
+            val km = getSystemService(KeyguardManager::class.java)
+            val pm = getSystemService(PowerManager::class.java)
+            val lockedOrDark = km?.isKeyguardLocked == true || pm?.isInteractive == false
+
+            if (lockedOrDark) {
+                // Screen is locked (shower/dishes): record headlessly inside the service without waiting for unlock!
+                startHeadlessLockedScreenDictation(fromEarbudButton)
+            } else {
+                openQuickCaptureOverlay(fromEarbudButton)
+            }
         }
     }
 
-    private fun finishCloudCapture(
+    private fun startHeadlessLockedScreenDictation(fromEarbudButton: Boolean) {
+        if (isCapturingDictation) return
+        isCapturingDictation = true
+        val settings = app.settingsStore.settings.value
+
+        serviceScope.launch {
+            if (settings.pauseMusicOnCapture) {
+                musicFocus.pauseMusicForCapture()
+            }
+            val preferEarbuds = settings.preferEarbudsMic && settings.cloudEarbudRoutingPrimary
+            val route = audioRouting.activateVoiceRouteAsync(preferEarbuds)
+
+            VoiceWakeStateBus.update {
+                it.copy(
+                    mode = VoiceWakeMode.CAPTURING_THOUGHT,
+                    activeAudioRoute = route.deviceName,
+                    isExternalHeadset = route.isExternalHeadset,
+                    statusMessage = "Lock-screen recording via ${route.deviceName} — speak freely...",
+                )
+            }
+            updateNotification(
+                title = "Recording thought on lock screen...",
+                subtitle = "Stops automatically on silence after speech",
+            )
+
+            val source = AudioWavRecorder.resolveAudioSource(route.isBluetoothRouted)
+            runCatching {
+                wavRecorder.start(
+                    audioSource = source,
+                    autoStopOnSilence = true,
+                    maxDurationMs = 90_000L,
+                    onAutoStopped = { savedWav ->
+                        finishHeadlessLockCapture(savedWav, route, fromEarbudButton)
+                    },
+                )
+            }.onFailure {
+                releaseAfterCapture()
+                isCapturingDictation = false
+                scheduleWakeRestart(1000L)
+            }
+        }
+    }
+
+    private fun finishHeadlessLockCapture(
         wavFile: File?,
         route: AudioInputRoute,
         fromEarbudButton: Boolean,
     ) {
         releaseAfterCapture()
         val settings = app.settingsStore.settings.value
-        if (wavFile == null) {
+        if (wavFile == null || wavFile.length() <= 16_000L) {
+            wavFile?.delete()
             isCapturingDictation = false
-            scheduleWakeRestart(delayMs = 500L)
+            updateServiceNotificationForState()
+            scheduleWakeRestart(500L)
             return
         }
 
         serviceScope.launch {
-            val res = cloudTranscriber.transcribeWav(
-                wavFile = wavFile,
-                geminiApiKey = settings.geminiApiKey,
-                geminiSttModel = settings.geminiSttModel,
-                geminiFallbackModel = settings.geminiModel,
-                openAiBaseUrl = settings.openAiSttBaseUrl,
-                openAiApiKey = settings.openAiSttApiKey,
-                openAiModel = settings.openAiSttModel,
-            )
-            res.fold(
-                onSuccess = { cloud ->
-                    saveCapturedThought(
-                        text = cloud.text,
-                        triggeredByEarbud = fromEarbudButton,
-                        route = route,
-                        audioFilePath = wavFile.absolutePath,
-                        transcriptionEngine = "${cloud.engine} (${cloud.model})",
+            var rawText = ""
+            var sttLabel = "Raw WAV Saved"
+
+            val localSpec = LocalModelCatalog.CURATED_MODELS
+                .plus(com.scattermaster.app.stt.DynamicModelCatalogFetcher.loadCached(this@VoiceWakeService))
+                .firstOrNull { it.id == settings.selectedLocalSttModelId }
+            val localMgr = LocalModelManager(this@VoiceWakeService)
+
+            if (settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA &&
+                localSpec != null &&
+                localSpec.kind != LocalModelKind.NATIVE_SPEECH_RECOGNIZER &&
+                localMgr.isInstalled(localSpec)
+            ) {
+                val res = runCatching {
+                    LocalSpeechEngine.transcribeWav(
+                        spec = localSpec,
+                        modelDir = localMgr.modelDir(localSpec.id),
+                        wavFile = wavFile,
+                        context = this@VoiceWakeService,
+                        picovoiceAccessKey = settings.picovoiceAccessKey,
                     )
-                },
-                onFailure = {
-                    saveCapturedThought(
-                        text = "Voice note recorded (${wavFile.name}) — tap to play raw WAV or edit",
-                        triggeredByEarbud = fromEarbudButton,
-                        route = route,
-                        audioFilePath = wavFile.absolutePath,
-                        transcriptionEngine = "Raw WAV Saved (Cloud Retry Needed)",
-                    )
-                },
-            )
-            isCapturingDictation = false
-            scheduleWakeRestart(delayMs = 500L)
-        }
-    }
-
-    private fun launchFallbackDictationRecognizer(fromEarbudButton: Boolean) {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            releaseAfterCapture()
-            isCapturingDictation = false
-            openQuickCaptureOverlay(fromEarbudButton)
-            return
-        }
-
-        val settings = app.settingsStore.settings.value
-        val route = audioRouting.activateVoiceRoute(settings.preferEarbudsMic)
-        VoiceWakeStateBus.update {
-            it.copy(
-                mode = VoiceWakeMode.CAPTURING_THOUGHT,
-                activeAudioRoute = route.deviceName,
-                isExternalHeadset = route.isExternalHeadset,
-                statusMessage = "Recording fallback dictation on ${route.deviceName}...",
-            )
-        }
-
-        speechRecognizer?.destroy()
-        val recognizer = createBestSpeechRecognizer()
-        speechRecognizer = recognizer
-        isListeningCycleActive = true
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
-
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {
-                val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                if (p.isNotBlank()) VoiceWakeStateBus.update { it.copy(lastHeardSnippet = p) }
-            }
-
-            override fun onResults(results: Bundle?) {
-                isListeningCycleActive = false
-                isCapturingDictation = false
-                releaseAfterCapture()
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                if (spoken.isNotBlank()) {
-                    saveCapturedThought(
-                        text = spoken,
-                        triggeredByEarbud = fromEarbudButton,
-                        route = route,
-                        audioFilePath = null,
-                        transcriptionEngine = "Android SpeechRecognizer Fallback",
-                    )
+                }.getOrDefault("")
+                if (res.isNotBlank()) {
+                    rawText = WakePhraseMatcher.stripTrailingStopPhrase(res, settings.stopPhrase)
+                    sttLabel = "${localSpec.name} (Lock-Screen)"
                 }
-                scheduleWakeRestart(delayMs = 500L)
+            } else if (settings.transcriptionApiKey.isNotBlank()) {
+                val res = cloudTranscriber.transcribeWithSingleKey(
+                    wavFile = wavFile,
+                    apiKey = settings.transcriptionApiKey,
+                    verifiedProvider = settings.transcriptionDetectedProvider,
+                    verifiedModel = settings.transcriptionDetectedModel,
+                )
+                res.onSuccess { cloud ->
+                    rawText = WakePhraseMatcher.stripTrailingStopPhrase(cloud.text, settings.stopPhrase)
+                    sttLabel = "${cloud.engine} (${cloud.model})"
+                }
             }
 
-            override fun onError(error: Int) {
-                isListeningCycleActive = false
-                isCapturingDictation = false
-                releaseAfterCapture()
-                scheduleWakeRestart(delayMs = 700L)
+            if (rawText.isBlank()) {
+                saveCapturedThought(
+                    text = "Lock-screen voice note (${wavFile.name}) — tap to transcribe or play WAV",
+                    triggeredByEarbud = fromEarbudButton,
+                    route = route,
+                    audioFilePath = wavFile.absolutePath,
+                    transcriptionEngine = "Raw WAV Saved (Cloud Retry Needed)",
+                )
+            } else {
+                val polished = app.rewordingEngine.polish(
+                    context = this@VoiceWakeService,
+                    rawText = rawText,
+                    settings = settings,
+                )
+                saveCapturedThought(
+                    text = polished.polishedText,
+                    triggeredByEarbud = fromEarbudButton,
+                    route = route,
+                    audioFilePath = wavFile.absolutePath,
+                    transcriptionEngine = sttLabel,
+                )
             }
-
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        runCatching { recognizer.startListening(intent) }.onFailure {
-            isListeningCycleActive = false
             isCapturingDictation = false
-            releaseAfterCapture()
-            scheduleWakeRestart(delayMs = 1500L)
+            updateServiceNotificationForState()
+            scheduleWakeRestart(550L)
         }
     }
 
@@ -485,6 +659,14 @@ class VoiceWakeService : Service() {
         return SpeechRecognizer.createSpeechRecognizer(this)
     }
 
+    private fun stopWakeDetectors() {
+        kwsEngine?.stop()
+        kwsEngine = null
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        isListeningCycleActive = false
+    }
+
     private fun scheduleWakeRestart(delayMs: Long) {
         if (!isServiceRunning) return
         mainHandler.postDelayed({ startWakeListeningLoop() }, delayMs)
@@ -497,11 +679,7 @@ class VoiceWakeService : Service() {
         audioFilePath: String?,
         transcriptionEngine: String?,
     ) {
-        val source = if (triggeredByEarbud || route.isExternalHeadset) {
-            CaptureSource.EARBUD
-        } else {
-            CaptureSource.VOICE_WAKE
-        }
+        val source = if (triggeredByEarbud || route.isExternalHeadset) CaptureSource.EARBUD else CaptureSource.VOICE_WAKE
         serviceScope.launch {
             val saved = app.repository.captureThought(
                 rawText = text,
@@ -518,16 +696,17 @@ class VoiceWakeService : Service() {
                 )
             }
             postConfirmationNotification(saved.entry.bucket.displayName, saved.entry.rawText)
-            updateNotification(
-                title = "Listening for \"${app.settingsStore.settings.value.wakePhrase}\"",
-                subtitle = "Last saved: ${saved.entry.bucket.displayName}",
-            )
         }
     }
 
-    private fun openQuickCaptureOverlay(fromEarbudButton: Boolean) {
+    private fun openQuickCaptureOverlay(fromEarbudButton: Boolean, prefill: String? = null) {
         val source = if (fromEarbudButton) CaptureSource.EARBUD else CaptureSource.VOICE_WAKE
-        val intent = QuickCaptureActivity.createIntent(this, source, startVoiceImmediately = true).apply {
+        val intent = QuickCaptureActivity.createIntent(
+            context = this,
+            source = source,
+            startVoiceImmediately = prefill.isNullOrBlank(),
+            prefillText = prefill,
+        ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         startActivity(intent)
@@ -536,18 +715,18 @@ class VoiceWakeService : Service() {
 
     private fun playConfirmationFeedback() {
         runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 55)
-            tone.startTone(ToneGenerator.TONE_PROP_ACK, 140)
-            mainHandler.postDelayed({ tone.release() }, 250L)
+            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 58)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+            mainHandler.postDelayed({ tone.release() }, 280L)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(VibratorManager::class.java)
-                vm?.defaultVibrator?.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+                    ?.vibrate(VibrationEffect.createOneShot(50L, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
-                val v = getSystemService(Vibrator::class.java)
-                v?.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
+                getSystemService(Vibrator::class.java)
+                    ?.vibrate(VibrationEffect.createOneShot(50L, VibrationEffect.DEFAULT_AMPLITUDE))
             }
         }
     }
@@ -580,13 +759,13 @@ class VoiceWakeService : Service() {
             .setOngoing(true)
             .setContentIntent(openAppIntent)
             .addAction(R.drawable.ic_quick_capture_tile, "Quick Capture", captureNowIntent)
-            .addAction(0, "Pause", stopIntent)
+            .addAction(0, "Stop Early", stopIntent)
             .build()
     }
 
     private fun updateNotification(title: String, subtitle: String) {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        manager.notify(NOTIFICATION_ID, buildServiceNotification(title, subtitle))
+        getSystemService(NotificationManager::class.java)
+            ?.notify(NOTIFICATION_ID, buildServiceNotification(title, subtitle))
     }
 
     private fun postConfirmationNotification(bucketName: String, text: String) {
@@ -599,8 +778,9 @@ class VoiceWakeService : Service() {
         )
         val notification = NotificationCompat.Builder(this, ScatterMasterApp.CHANNEL_CAPTURE_FEEDBACK)
             .setSmallIcon(R.drawable.ic_quick_capture_tile)
-            .setContentTitle("Captured -> $bucketName")
+            .setContentTitle("Saved on Lock Screen -> $bucketName")
             .setContentText(text)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
@@ -609,19 +789,19 @@ class VoiceWakeService : Service() {
 
     private fun stopSelfCompletely() {
         isServiceRunning = false
+        _isRunning.value = false
         isCapturingDictation = false
-        isListeningCycleActive = false
         mainHandler.removeCallbacksAndMessages(null)
+        stopWakeDetectors()
         if (wavRecorder.isRecording) wavRecorder.cancel()
-        speechRecognizer?.destroy()
-        speechRecognizer = null
         releaseAfterCapture()
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
-        app.settingsStore.update { it.copy(voiceWakeEnabled = false) }
+        app.settingsStore.update { it.copy(voiceWakeEnabled = false, timedWakeEndsAtEpochMs = 0L) }
         VoiceWakeStateBus.update {
             it.copy(
                 mode = VoiceWakeMode.STOPPED,
+                timedSessionMinutesLeft = 0,
                 statusMessage = "Hands-free voice wake is off",
             )
         }
@@ -630,10 +810,12 @@ class VoiceWakeService : Service() {
     }
 
     override fun onDestroy() {
+        _isRunning.value = false
         runCatching { unregisterReceiver(screenReceiver) }
+        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
         mainHandler.removeCallbacksAndMessages(null)
+        stopWakeDetectors()
         if (wavRecorder.isRecording) wavRecorder.cancel()
-        speechRecognizer?.destroy()
         mediaSession?.release()
         releaseAfterCapture()
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -645,13 +827,26 @@ class VoiceWakeService : Service() {
 
     companion object {
         const val ACTION_START = "com.scattermaster.app.action.START_VOICE_WAKE"
+        const val ACTION_START_TIMED = "com.scattermaster.app.action.START_TIMED_WAKE"
         const val ACTION_STOP = "com.scattermaster.app.action.STOP_VOICE_WAKE"
         const val ACTION_TRIGGER_CAPTURE_NOW = "com.scattermaster.app.action.TRIGGER_CAPTURE_NOW"
+        const val EXTRA_DURATION_MINUTES = "extra_duration_minutes"
         private const val NOTIFICATION_ID = 4101
         private const val CONFIRM_NOTIFICATION_ID = 4102
 
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
         fun start(context: Context) {
             val intent = Intent(context, VoiceWakeService::class.java).apply { action = ACTION_START }
+            context.startForegroundService(intent)
+        }
+
+        fun startTimedSession(context: Context, durationMinutes: Int) {
+            val intent = Intent(context, VoiceWakeService::class.java).apply {
+                action = ACTION_START_TIMED
+                putExtra(EXTRA_DURATION_MINUTES, durationMinutes)
+            }
             context.startForegroundService(intent)
         }
 

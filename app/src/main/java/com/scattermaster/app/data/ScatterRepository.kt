@@ -29,6 +29,7 @@ import com.scattermaster.app.data.model.RitualCheckIn
 import com.scattermaster.app.data.model.RitualCheckStatus
 import com.scattermaster.app.data.model.TimeBlock
 import com.scattermaster.app.data.prefs.AppSettingsStore
+import com.scattermaster.app.sync.AutoSyncScheduler
 import com.scattermaster.app.sync.SyncEnvelope
 import com.scattermaster.app.sync.SyncTombstone
 import kotlinx.coroutines.flow.Flow
@@ -174,6 +175,11 @@ class ScatterRepository(
         )
 
         dao.insertEntryWithTrace(entryEntity, traceEntity)
+        appContext?.let { ctx ->
+            if (settingsStore.settings.value.autoSyncOnCapture) {
+                AutoSyncScheduler.enqueueImmediateCaptureSync(ctx)
+            }
+        }
         return CaptureWithTrace(entryEntity.toDomain(), traceEntity.toDomain())
     }
 

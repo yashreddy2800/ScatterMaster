@@ -13,16 +13,20 @@ object WakePhraseMatcher {
         val normalizedWake = normalize(configuredWakePhrase).ifBlank { "hey notepad" }
         val variants = buildList {
             add(normalizedWake)
-            if (normalizedWake == "hey notepad") {
+            add("hey notepad")
+            add("hey notebook")
+            if (normalizedWake == "hey notepad" || normalizedWake == "hey notebook") {
                 add("hey note pad")
                 add("a notepad")
                 add("a note pad")
                 add("hey notepads")
-                add("hey note")
-                add("say notepad")
+                add("hey note book")
+                add("a notebook")
+                add("hey notebooks")
                 add("ok notepad")
+                add("ok notebook")
             }
-        }
+        }.distinct()
 
         val lowerWords = cleanTranscript.lowercase()
         for (variant in variants) {

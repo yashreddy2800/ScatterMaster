@@ -21,6 +21,32 @@ enum class LocalLlmRuntimePreference(val label: String) {
 }
 
 @Serializable
+enum class FloatingBubbleStyle(val label: String, val subtitle: String) {
+    ORB_HALO("Orb Halo", "Breathing ambient halo around glyph core"),
+    MINIMAL_RING("Minimal Ring", "Thin translucent precision stroke"),
+    EDITORIAL_PILL("Editorial Pill", "Compact pill badge + live dot"),
+    LIQUID_SQUIRCLE("Liquid Squircle", "Material 3 Expressive rounded tile"),
+    STEALTH_DOT("Stealth Dot", "Frosted micro-dot that expands on touch"),
+}
+
+@Serializable
+enum class DesignPreset(val label: String, val subtitle: String) {
+    MATERIAL_YOU("Material You", "Dynamic wallpaper palette (Android 12+)"),
+    EDITORIAL_IVORY("Editorial Ink & Ivory", "Calm journal surfaces & serif headers"),
+    BOTANICAL_SAGE("Botanical Sage & Teal", "Soft organic tonal green containers"),
+    MIDNIGHT_SLATE("Midnight Slate Expressive", "Deep slate indigo high-contrast containers"),
+    COMPACT_DENSE("Compact Ultra-Dense", "Tighter 4-8dp rows & maximum density"),
+}
+
+@Serializable
+enum class WakeListenMode(val label: String, val subtitle: String) {
+    TIMED_SESSION("Timed Session (30/45/60m)", "Recommended for shower/dishes (<2% total battery, works locked)"),
+    BLUETOOTH_CONNECTED("Earbuds Auto-Arm", "Listens only while Bluetooth earbuds are connected"),
+    ALWAYS_ARMED("24/7 Always-Armed (Lock Screen)", "~1.5-3%/hr continuous KWS on 10,000 mAh"),
+    SCREEN_ON_ONLY("Screen-On Only", "No screen-off background listening"),
+}
+
+@Serializable
 enum class DetectedApiProvider(val displayName: String, val baseUrl: String) {
     GROQ("Groq", "https://api.groq.com/openai/v1"),
     GEMINI("Google Gemini", "https://generativelanguage.googleapis.com/v1beta"),

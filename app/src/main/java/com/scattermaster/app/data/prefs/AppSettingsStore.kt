@@ -3,10 +3,13 @@ package com.scattermaster.app.data.prefs
 import android.content.Context
 import androidx.core.content.edit
 import com.scattermaster.app.data.model.AiEngineMode
+import com.scattermaster.app.data.model.DesignPreset
 import com.scattermaster.app.data.model.DetectedApiProvider
+import com.scattermaster.app.data.model.FloatingBubbleStyle
 import com.scattermaster.app.data.model.LocalLlmRuntimePreference
 import com.scattermaster.app.data.model.ThemePreference
 import com.scattermaster.app.data.model.TranscriptionMode
+import com.scattermaster.app.data.model.WakeListenMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,7 +21,13 @@ data class AppSettings(
     val wakePhrase: String = "hey notepad",
     val stopPhrase: String = "stop notepad",
     val voiceWakeEnabled: Boolean = false,
+    val wakeListenMode: WakeListenMode = WakeListenMode.TIMED_SESSION,
+    val timedWakeDurationMinutes: Int = 45,
+    val timedWakeEndsAtEpochMs: Long = 0L,
     val floatingBubbleEnabled: Boolean = true,
+    val floatingBubbleSizeDp: Float = 52f,
+    val floatingBubbleStyle: FloatingBubbleStyle = FloatingBubbleStyle.ORB_HALO,
+    val shakePhoneToWakeBubble: Boolean = true,
     val assistantSwipeEnabled: Boolean = true,
     val preferEarbudsMic: Boolean = true,
     val cloudEarbudRoutingPrimary: Boolean = true,
@@ -26,10 +35,21 @@ data class AppSettings(
     val autoResumeMusicAfterCapture: Boolean = true,
     val keepCpuAwakeForVoice: Boolean = false,
     val lockScreenCaptureEnabled: Boolean = true,
+    // Discontinued in v1.5.0: bottom-corner pulls remain permanently disabled.
     val cornerOverlayEnabled: Boolean = false,
-    val leftCornerTriggerEnabled: Boolean = true,
-    val rightCornerTriggerEnabled: Boolean = true,
+    val leftCornerTriggerEnabled: Boolean = false,
+    val rightCornerTriggerEnabled: Boolean = false,
     val cornerPullThresholdDp: Float = 56f,
+    val designPreset: DesignPreset = DesignPreset.MATERIAL_YOU,
+    val rewordingEnabled: Boolean = true,
+    val rewordingCustomPrompt: String = "",
+    val picovoiceAccessKey: String = "",
+    val picovoiceVerified: Boolean = false,
+    val picovoiceVerifyStatus: String = "Not tested",
+    val autoSyncOnCapture: Boolean = true,
+    val periodicSyncEnabled: Boolean = true,
+    val lanSyncEnabled: Boolean = false,
+    val lanPeerEndpoint: String = "",
 
     // Engine 1: Voice Transcription Mode (Android "Hey Notepad" & Floating Bubble only)
     val transcriptionMode: TranscriptionMode = TranscriptionMode.CLOUD_API,
@@ -105,7 +125,17 @@ class AppSettingsStore(context: Context) {
             wakePhrase = prefs.getString("wake_phrase", "hey notepad") ?: "hey notepad",
             stopPhrase = prefs.getString("stop_phrase", "stop notepad") ?: "stop notepad",
             voiceWakeEnabled = prefs.getBoolean("voice_wake_enabled", false),
+            wakeListenMode = runCatching {
+                WakeListenMode.valueOf(prefs.getString("wake_listen_mode", WakeListenMode.TIMED_SESSION.name)!!)
+            }.getOrDefault(WakeListenMode.TIMED_SESSION),
+            timedWakeDurationMinutes = prefs.getInt("timed_wake_duration_min", 45).coerceIn(10, 180),
+            timedWakeEndsAtEpochMs = prefs.getLong("timed_wake_ends_at_ms", 0L),
             floatingBubbleEnabled = prefs.getBoolean("floating_bubble_enabled", true),
+            floatingBubbleSizeDp = prefs.getFloat("floating_bubble_size_dp", 52f).coerceIn(36f, 72f),
+            floatingBubbleStyle = runCatching {
+                FloatingBubbleStyle.valueOf(prefs.getString("floating_bubble_style", FloatingBubbleStyle.ORB_HALO.name)!!)
+            }.getOrDefault(FloatingBubbleStyle.ORB_HALO),
+            shakePhoneToWakeBubble = prefs.getBoolean("shake_phone_to_wake_bubble", true),
             assistantSwipeEnabled = prefs.getBoolean("assistant_swipe_enabled", true),
             preferEarbudsMic = prefs.getBoolean("prefer_earbuds_mic", true),
             cloudEarbudRoutingPrimary = prefs.getBoolean("cloud_earbud_routing_primary", true),
@@ -113,10 +143,22 @@ class AppSettingsStore(context: Context) {
             autoResumeMusicAfterCapture = prefs.getBoolean("auto_resume_music", true),
             keepCpuAwakeForVoice = prefs.getBoolean("keep_cpu_awake", false),
             lockScreenCaptureEnabled = prefs.getBoolean("lock_screen_capture", true),
-            cornerOverlayEnabled = prefs.getBoolean("corner_overlay_enabled", false),
-            leftCornerTriggerEnabled = prefs.getBoolean("left_corner_enabled", true),
-            rightCornerTriggerEnabled = prefs.getBoolean("right_corner_enabled", true),
+            cornerOverlayEnabled = false,
+            leftCornerTriggerEnabled = false,
+            rightCornerTriggerEnabled = false,
             cornerPullThresholdDp = prefs.getFloat("corner_pull_dp", 56f),
+            designPreset = runCatching {
+                DesignPreset.valueOf(prefs.getString("design_preset", DesignPreset.MATERIAL_YOU.name)!!)
+            }.getOrDefault(DesignPreset.MATERIAL_YOU),
+            rewordingEnabled = prefs.getBoolean("rewording_enabled", true),
+            rewordingCustomPrompt = prefs.getString("rewording_custom_prompt", "") ?: "",
+            picovoiceAccessKey = prefs.getString("picovoice_access_key", "") ?: "",
+            picovoiceVerified = prefs.getBoolean("picovoice_verified", false),
+            picovoiceVerifyStatus = prefs.getString("picovoice_verify_status", "Not tested") ?: "Not tested",
+            autoSyncOnCapture = prefs.getBoolean("auto_sync_on_capture", true),
+            periodicSyncEnabled = prefs.getBoolean("periodic_sync_enabled", true),
+            lanSyncEnabled = prefs.getBoolean("lan_sync_enabled", false),
+            lanPeerEndpoint = prefs.getString("lan_peer_endpoint", "") ?: "",
 
             transcriptionMode = runCatching {
                 TranscriptionMode.valueOf(prefs.getString("transcription_mode", TranscriptionMode.CLOUD_API.name)!!)
@@ -178,7 +220,13 @@ class AppSettingsStore(context: Context) {
             putString("wake_phrase", next.wakePhrase.trim().lowercase().ifBlank { "hey notepad" })
             putString("stop_phrase", next.stopPhrase.trim().lowercase().ifBlank { "stop notepad" })
             putBoolean("voice_wake_enabled", next.voiceWakeEnabled)
+            putString("wake_listen_mode", next.wakeListenMode.name)
+            putInt("timed_wake_duration_min", next.timedWakeDurationMinutes.coerceIn(10, 180))
+            putLong("timed_wake_ends_at_ms", next.timedWakeEndsAtEpochMs)
             putBoolean("floating_bubble_enabled", next.floatingBubbleEnabled)
+            putFloat("floating_bubble_size_dp", next.floatingBubbleSizeDp.coerceIn(36f, 72f))
+            putString("floating_bubble_style", next.floatingBubbleStyle.name)
+            putBoolean("shake_phone_to_wake_bubble", next.shakePhoneToWakeBubble)
             putBoolean("assistant_swipe_enabled", next.assistantSwipeEnabled)
             putBoolean("prefer_earbuds_mic", next.preferEarbudsMic)
             putBoolean("cloud_earbud_routing_primary", next.cloudEarbudRoutingPrimary)
@@ -186,10 +234,20 @@ class AppSettingsStore(context: Context) {
             putBoolean("auto_resume_music", next.autoResumeMusicAfterCapture)
             putBoolean("keep_cpu_awake", next.keepCpuAwakeForVoice)
             putBoolean("lock_screen_capture", next.lockScreenCaptureEnabled)
-            putBoolean("corner_overlay_enabled", next.cornerOverlayEnabled)
-            putBoolean("left_corner_enabled", next.leftCornerTriggerEnabled)
-            putBoolean("right_corner_enabled", next.rightCornerTriggerEnabled)
+            putBoolean("corner_overlay_enabled", false)
+            putBoolean("left_corner_enabled", false)
+            putBoolean("right_corner_enabled", false)
             putFloat("corner_pull_dp", next.cornerPullThresholdDp)
+            putString("design_preset", next.designPreset.name)
+            putBoolean("rewording_enabled", next.rewordingEnabled)
+            putString("rewording_custom_prompt", next.rewordingCustomPrompt.trim())
+            putString("picovoice_access_key", next.picovoiceAccessKey.trim())
+            putBoolean("picovoice_verified", next.picovoiceVerified)
+            putString("picovoice_verify_status", next.picovoiceVerifyStatus)
+            putBoolean("auto_sync_on_capture", next.autoSyncOnCapture)
+            putBoolean("periodic_sync_enabled", next.periodicSyncEnabled)
+            putBoolean("lan_sync_enabled", next.lanSyncEnabled)
+            putString("lan_peer_endpoint", next.lanPeerEndpoint.trim())
 
             putString("transcription_mode", next.transcriptionMode.name)
             putString("transcription_api_key", next.transcriptionApiKey.trim())

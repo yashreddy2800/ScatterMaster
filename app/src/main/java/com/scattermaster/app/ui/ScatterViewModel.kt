@@ -14,6 +14,8 @@ import com.scattermaster.app.ai.LocalLlmInstallState
 import com.scattermaster.app.ai.LocalLlmModelSpec
 import com.scattermaster.app.analytics.TimeAnalyticsEngine
 import com.scattermaster.app.analytics.TimeAnalyticsSummary
+import com.scattermaster.app.capture.ScatterAccessibilityService
+import com.scattermaster.app.capture.VoiceWakeService
 import com.scattermaster.app.capture.VoiceWakeStateBus
 import com.scattermaster.app.capture.VoiceWakeUiState
 import com.scattermaster.app.data.model.AiEngineMode
@@ -23,7 +25,9 @@ import com.scattermaster.app.data.model.CaptureEntry
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.CaptureWithTrace
 import com.scattermaster.app.data.model.DailyRitual
+import com.scattermaster.app.data.model.DesignPreset
 import com.scattermaster.app.data.model.DetectedApiProvider
+import com.scattermaster.app.data.model.FloatingBubbleStyle
 import com.scattermaster.app.data.model.LocalLlmRuntimePreference
 import com.scattermaster.app.data.model.MilestoneReward
 import com.scattermaster.app.data.model.NotebookExportFormat
@@ -31,14 +35,20 @@ import com.scattermaster.app.data.model.RitualCheckIn
 import com.scattermaster.app.data.model.RitualCheckStatus
 import com.scattermaster.app.data.model.ThemePreference
 import com.scattermaster.app.data.model.TranscriptionMode
+import com.scattermaster.app.data.model.WakeListenMode
 import com.scattermaster.app.data.prefs.AppSettings
 import com.scattermaster.app.export.NotebookBridgeExporter
 import com.scattermaster.app.ingest.IngestedMediaResult
 import com.scattermaster.app.stt.DynamicModelCatalogFetcher
+import com.scattermaster.app.stt.KwsInstallState
 import com.scattermaster.app.stt.LocalModelCatalog
 import com.scattermaster.app.stt.LocalModelManager
 import com.scattermaster.app.stt.LocalModelSpec
+import com.scattermaster.app.stt.LocalSpeechEngine
 import com.scattermaster.app.stt.ModelInstallState
+import com.scattermaster.app.stt.SherpaKwsInstaller
+import com.scattermaster.app.sync.AutoSyncScheduler
+import com.scattermaster.app.sync.LanSyncClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +72,7 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
     val settingsStore = app.settingsStore
 
     val localModelManager = LocalModelManager(app)
+    val kwsInstaller = SherpaKwsInstaller(app)
     private val cloudTranscriber = CloudAudioTranscriber()
     private val cloudAiClient = CloudAiClient()
 
@@ -115,11 +126,37 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
     private val _isVerifyingLocalLlm = MutableStateFlow(false)
     val isVerifyingLocalLlm: StateFlow<Boolean> = _isVerifyingLocalLlm.asStateFlow()
 
+    private val _isVerifyingPicovoice = MutableStateFlow(false)
+    val isVerifyingPicovoice: StateFlow<Boolean> = _isVerifyingPicovoice.asStateFlow()
+
+    val kwsInstallState: StateFlow<KwsInstallState> = kwsInstaller.state
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _streamFilter = MutableStateFlow(StreamFilter.ALL)
     val streamFilter: StateFlow<StreamFilter> = _streamFilter.asStateFlow()
+
+    val filteredCaptures: StateFlow<List<CaptureWithTrace>> = combine(
+        captures,
+        _searchQuery,
+        _streamFilter,
+    ) { all, query, filter ->
+        val q = query.trim().lowercase()
+        all.filter { item ->
+            val matchesBucket = when (filter) {
+                StreamFilter.ALL -> true
+                StreamFilter.DAILY_RITUAL -> item.entry.bucket == BucketType.DAILY_RITUAL
+                StreamFilter.MILESTONE_REWARD -> item.entry.bucket == BucketType.MILESTONE_REWARD
+                StreamFilter.PENDING_NOTEBOOK -> !item.entry.syncedToNotebook
+            }
+            val matchesQuery = q.isEmpty() ||
+                item.entry.rawText.lowercase().contains(q) ||
+                item.entry.tags.any { it.lowercase().contains(q) } ||
+                item.trace?.reasoningSummary?.lowercase()?.contains(q) == true
+            matchesBucket && matchesQuery
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _synthesisReport = MutableStateFlow<AiSynthesisReport?>(null)
     val synthesisReport: StateFlow<AiSynthesisReport?> = _synthesisReport.asStateFlow()
@@ -152,6 +189,108 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
 
     fun setThemePreference(preference: ThemePreference) {
         settingsStore.update { it.copy(themePreference = preference) }
+    }
+
+    fun setDesignPreset(preset: DesignPreset) {
+        settingsStore.update { it.copy(designPreset = preset) }
+    }
+
+    fun setFloatingBubbleSize(sizeDp: Float) {
+        settingsStore.update { it.copy(floatingBubbleSizeDp = sizeDp.coerceIn(36f, 72f)) }
+    }
+
+    fun setFloatingBubbleStyle(style: FloatingBubbleStyle) {
+        settingsStore.update { it.copy(floatingBubbleStyle = style) }
+    }
+
+    fun setShakePhoneToWakeBubble(enabled: Boolean) {
+        settingsStore.update { it.copy(shakePhoneToWakeBubble = enabled) }
+    }
+
+    fun wakeSnoozedBubbleNow() {
+        ScatterAccessibilityService.instance?.wakeFromSnoozeNow()
+    }
+
+    fun setRewordingEnabled(enabled: Boolean, customPrompt: String = settings.value.rewordingCustomPrompt) {
+        settingsStore.update { it.copy(rewordingEnabled = enabled, rewordingCustomPrompt = customPrompt) }
+    }
+
+    fun setWakeListenMode(mode: WakeListenMode, timedMinutes: Int = settings.value.timedWakeDurationMinutes) {
+        settingsStore.update {
+            it.copy(
+                wakeListenMode = mode,
+                timedWakeDurationMinutes = timedMinutes.coerceIn(10, 180),
+            )
+        }
+    }
+
+    fun startTimedWakeSession(minutes: Int = settings.value.timedWakeDurationMinutes) {
+        VoiceWakeService.startTimedSession(app, minutes.coerceIn(10, 180))
+    }
+
+    fun stopWakeService() {
+        VoiceWakeService.stop(app)
+    }
+
+    fun installKwsWakeModel() {
+        viewModelScope.launch {
+            val ok = kwsInstaller.installIfNeeded()
+            _statusBanner.value = if (ok) {
+                "Installed lock-screen \"Hey Notepad\" / \"Hey Notebook\" KWS model (15 MB)"
+            } else {
+                "KWS wake model download failed"
+            }
+        }
+    }
+
+    fun uninstallKwsWakeModel() {
+        kwsInstaller.uninstall()
+    }
+
+    fun verifyPicovoiceAccessKey(accessKey: String) {
+        val clean = accessKey.trim()
+        settingsStore.update {
+            it.copy(
+                picovoiceAccessKey = clean,
+                picovoiceVerified = false,
+                picovoiceVerifyStatus = if (clean.isEmpty()) "Not tested" else "Checking Picovoice license...",
+            )
+        }
+        if (clean.isEmpty() || _isVerifyingPicovoice.value) return
+        viewModelScope.launch {
+            _isVerifyingPicovoice.value = true
+            val cheetahSpec = _localSttModels.value.firstOrNull {
+                it.id.startsWith("cheetah-") && localModelManager.isInstalled(it)
+            }
+            val modelDir = cheetahSpec?.let { localModelManager.modelDir(it.id) }
+            val res = LocalSpeechEngine.verifyPicovoiceKey(app, clean, modelDir)
+            settingsStore.update {
+                it.copy(
+                    picovoiceAccessKey = clean,
+                    picovoiceVerified = res.isSuccess,
+                    picovoiceVerifyStatus = res.getOrElse { err -> "Failed: ${err.message}" },
+                )
+            }
+            _statusBanner.value = res.getOrElse { err -> "Picovoice error: ${err.message}" }
+            _isVerifyingPicovoice.value = false
+        }
+    }
+
+    fun setAutoSyncPreferences(
+        autoOnCapture: Boolean = settings.value.autoSyncOnCapture,
+        periodic: Boolean = settings.value.periodicSyncEnabled,
+        lanEnabled: Boolean = settings.value.lanSyncEnabled,
+        lanEndpoint: String = settings.value.lanPeerEndpoint,
+    ) {
+        settingsStore.update {
+            it.copy(
+                autoSyncOnCapture = autoOnCapture,
+                periodicSyncEnabled = periodic,
+                lanSyncEnabled = lanEnabled,
+                lanPeerEndpoint = lanEndpoint.trim(),
+            )
+        }
+        AutoSyncScheduler.schedulePeriodic(app, periodic)
     }
 
     fun setTranscriptionMode(mode: TranscriptionMode) {
@@ -340,28 +479,34 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
         repository.previewDateAndPlacement(text)
 
     suspend fun extractImageOcr(uri: Uri): IngestedMediaResult {
-        val geminiKey = if (settings.value.aiDetectedProvider == DetectedApiProvider.GEMINI) {
-            settings.value.aiApiKey
-        } else {
-            settings.value.geminiApiKey
+        val s = settings.value
+        val geminiKey = if (s.aiDetectedProvider == DetectedApiProvider.GEMINI) s.aiApiKey else s.geminiApiKey
+        val groqKey = when {
+            s.aiDetectedProvider == DetectedApiProvider.GROQ -> s.aiApiKey
+            s.transcriptionDetectedProvider == DetectedApiProvider.GROQ -> s.transcriptionApiKey
+            else -> ""
         }
         return mediaHelper.extractFromImageUri(
             uri = uri,
             geminiApiKey = geminiKey,
-            geminiModel = settings.value.geminiModel,
+            geminiModel = s.geminiModel,
+            groqApiKey = groqKey,
         )
     }
 
     suspend fun extractVideoNote(uri: Uri): IngestedMediaResult {
-        val geminiKey = if (settings.value.aiDetectedProvider == DetectedApiProvider.GEMINI) {
-            settings.value.aiApiKey
-        } else {
-            settings.value.geminiApiKey
+        val s = settings.value
+        val geminiKey = if (s.aiDetectedProvider == DetectedApiProvider.GEMINI) s.aiApiKey else s.geminiApiKey
+        val groqKey = when {
+            s.aiDetectedProvider == DetectedApiProvider.GROQ -> s.aiApiKey
+            s.transcriptionDetectedProvider == DetectedApiProvider.GROQ -> s.transcriptionApiKey
+            else -> ""
         }
         return mediaHelper.extractFromVideoUri(
             uri = uri,
             geminiApiKey = geminiKey,
-            geminiModel = settings.value.geminiModel,
+            geminiModel = s.geminiModel,
+            groqApiKey = groqKey,
         )
     }
 
@@ -425,16 +570,46 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
         if (_isSyncing.value) return
         viewModelScope.launch {
             _isSyncing.value = true
-            val local = repository.buildSyncEnvelope()
-            googleSync.syncEnvelope(local).fold(
-                onSuccess = { merged ->
-                    repository.applyMergedEnvelope(merged)
-                    _statusBanner.value = "Synced ${merged.entries.size} thoughts with Google Drive"
-                },
-                onFailure = { err ->
-                    _statusBanner.value = err.message ?: "Sync failed"
-                },
-            )
+            val s = settings.value
+            val hasGoogle = s.googleRefreshToken.isNotBlank() || s.googleAccessToken.isNotBlank()
+            val hasLan = s.lanSyncEnabled && s.lanPeerEndpoint.isNotBlank()
+
+            if (!hasGoogle && !hasLan) {
+                _statusBanner.value = "Connect Google Account or enable Wi-Fi LAN Peer Sync first"
+                _isSyncing.value = false
+                return@launch
+            }
+
+            if (hasGoogle) {
+                val local = repository.buildSyncEnvelope()
+                googleSync.syncEnvelope(local).fold(
+                    onSuccess = { merged ->
+                        repository.applyMergedEnvelope(merged)
+                        _statusBanner.value = "Synced ${merged.entries.size} thoughts with Google Drive"
+                    },
+                    onFailure = { err ->
+                        _statusBanner.value = err.message ?: "Google Drive sync failed"
+                    },
+                )
+            }
+            if (hasLan) {
+                val local = repository.buildSyncEnvelope()
+                LanSyncClient.syncWithPeer(s.lanPeerEndpoint, local).fold(
+                    onSuccess = { merged ->
+                        repository.applyMergedEnvelope(merged)
+                        settingsStore.update {
+                            it.copy(
+                                lastCloudSyncEpochMs = System.currentTimeMillis(),
+                                lastSyncStatus = "LAN Synced ${merged.entries.size} thoughts",
+                            )
+                        }
+                        _statusBanner.value = "Synced ${merged.entries.size} thoughts via Wi-Fi LAN"
+                    },
+                    onFailure = { err ->
+                        _statusBanner.value = err.message ?: "LAN sync failed"
+                    },
+                )
+            }
             _isSyncing.value = false
         }
     }

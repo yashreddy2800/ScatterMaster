@@ -7,12 +7,10 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -31,9 +29,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,6 +58,7 @@ import com.scattermaster.app.data.model.AiSynthesisReport
 import com.scattermaster.app.data.model.CaptureEntry
 import com.scattermaster.app.data.model.CaptureWithTrace
 import com.scattermaster.app.data.model.NotebookExportFormat
+import com.scattermaster.app.ui.theme.MdSpacing
 import com.scattermaster.app.ui.theme.ScatterColors
 
 @Composable
@@ -73,11 +73,12 @@ fun RhythmBridgeScreen(
     onRunSynthesis: () -> Unit,
     buildExportText: (NotebookExportFormat, Boolean) -> String,
 ) {
-    val palette = ScatterColors.palette
+    val tokens = ScatterColors.tokens
     val context = LocalContext.current
     var selectedFormat by remember { mutableStateOf(NotebookExportFormat.PLAIN_TEXT_DIGEST) }
     var includeTracesInMarkdown by remember { mutableStateOf(true) }
     var pageRefInput by remember(defaultPageRef) { mutableStateOf(defaultPageRef) }
+    val cardShape = RoundedCornerShape(tokens.cardRadius)
 
     val exportPreview = remember(selectedFormat, captures, includeTracesInMarkdown) {
         buildExportText(selectedFormat, includeTracesInMarkdown)
@@ -102,29 +103,32 @@ fun RhythmBridgeScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .background(MaterialTheme.colorScheme.surface),
+        contentPadding = PaddingValues(
+            start = tokens.screenHorizontal,
+            end = tokens.screenHorizontal,
+            top = MdSpacing.sm,
+            bottom = 96.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(tokens.listGap),
     ) {
-        // 1. Time-based analytics overview
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rhythm_analytics", contentType = "analytics") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(tokens.cardPadding)) {
                     Text(
                         text = "Time-based rhythm",
                         style = MaterialTheme.typography.headlineSmall,
-                        color = palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Every capture keeps its local timestamp so you can spot when your mind wanders most productively.",
+                        text = "Every capture keeps its local timestamp so you can spot when ideas and habits cluster most naturally.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.graphite,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(12.dp))
 
@@ -132,28 +136,16 @@ fun RhythmBridgeScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        StatCell(
-                            label = "Captures",
-                            value = "${analytics.totalCaptures}",
-                            modifier = Modifier.weight(1f),
-                        )
-                        StatCell(
-                            label = "Peak block",
-                            value = analytics.peakTimeBlock?.label ?: "None",
-                            modifier = Modifier.weight(1f),
-                        )
-                        StatCell(
-                            label = "Voice / Pull",
-                            value = "${analytics.voiceCaptures} / ${analytics.gestureCaptures}",
-                            modifier = Modifier.weight(1f),
-                        )
+                        StatCell(label = "Captures", value = "${analytics.totalCaptures}", modifier = Modifier.weight(1f))
+                        StatCell(label = "Peak block", value = analytics.peakTimeBlock?.label ?: "None", modifier = Modifier.weight(1f))
+                        StatCell(label = "Voice", value = "${analytics.voiceCaptures}", modifier = Modifier.weight(1f))
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = "24-hour capture distribution (Teal = Ritual, Brass = Reward)",
+                        text = "24-hour capture distribution (Rituals vs. Rewards)",
                         style = MaterialTheme.typography.labelMedium,
-                        color = palette.graphite,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(8.dp))
 
@@ -171,13 +163,13 @@ fun RhythmBridgeScreen(
                             Text(
                                 text = hr,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.graphite,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider(color = palette.hairline)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(modifier = Modifier.height(10.dp))
 
                     analytics.timeBlockStats.filter { it.total > 0 }.forEach { blockStat ->
@@ -190,12 +182,12 @@ fun RhythmBridgeScreen(
                             Text(
                                 text = "${blockStat.block.label} (${blockStat.block.hoursLabel})",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = palette.ink,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
                                 text = "${blockStat.ritualCount} ritual, ${blockStat.rewardCount} reward",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.graphite,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -203,15 +195,13 @@ fun RhythmBridgeScreen(
             }
         }
 
-        // 2. Native AI Synthesis
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rhythm_synthesis", contentType = "synthesis") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(tokens.cardPadding)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -221,66 +211,70 @@ fun RhythmBridgeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.indigo, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Text(
                                 text = "AI pattern synthesis",
                                 style = MaterialTheme.typography.titleMedium,
-                                color = palette.ink,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
                         TextButton(onClick = onRunSynthesis, enabled = !isSynthesizing) {
-                            Text(
-                                text = if (isSynthesizing) "Running..." else "Synthesize",
-                                color = palette.indigo,
-                            )
+                            Text(if (isSynthesizing) "Running..." else "Synthesize")
                         }
                     }
                     if (synthesisReport != null) {
-                        Text(text = synthesisReport.headline, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
+                        Text(
+                            text = synthesisReport.headline,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "Themes: ${synthesisReport.keyThemes.joinToString(", ")}",
                             style = MaterialTheme.typography.labelMedium,
-                            color = palette.indigo,
+                            color = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         synthesisReport.suggestedActions.forEach { action ->
                             Text(
-                                text = "- $action",
+                                text = "• $action",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = palette.graphite,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     } else {
                         Text(
-                            text = "Tap Synthesize to organize themes, peak scatterfocus hours, and recommended ritual promotions.",
+                            text = "Tap Synthesize to surface themes, peak focus hours, and recommended ritual promotions.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = palette.graphite,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
             }
         }
 
-        // 3. Physical Notebook Reconciliation Bridge
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rhythm_bridge", contentType = "bridge") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(tokens.cardPadding)) {
                     Text(
                         text = "Physical notebook bridge",
                         style = MaterialTheme.typography.headlineSmall,
-                        color = palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "${analytics.syncedToNotebookCount} logged in notebook · ${pendingSync.size} waiting for transcription",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = palette.graphite,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -310,42 +304,40 @@ fun RhythmBridgeScreen(
                                 Icon(
                                     Icons.Rounded.CheckCircle,
                                     contentDescription = "Mark transcribed",
-                                    tint = palette.indigo.copy(alpha = 0.45f),
+                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
                                     modifier = Modifier.size(20.dp),
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = entry.rawText,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.ink,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
                                         text = "${entry.localDate} · ${entry.bucket.displayName} · Tap to mark on $pageRefInput",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.graphite,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
-                            HorizontalDivider(color = palette.hairline)
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                     }
                 }
             }
         }
 
-        // 4. Multi-format Export & Copy
-        item {
-            Surface(
-                color = palette.sheet,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.hairline),
+        item(key = "rhythm_export", contentType = "export") {
+            Card(
+                shape = cardShape,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(modifier = Modifier.padding(tokens.cardPadding)) {
                     Text(
                         text = "Export for AI or notebook",
                         style = MaterialTheme.typography.titleMedium,
-                        color = palette.ink,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -356,17 +348,16 @@ fun RhythmBridgeScreen(
                                 .fillMaxWidth()
                                 .padding(bottom = 6.dp)
                                 .clickable { selectedFormat = format },
-                            color = if (selected) palette.inset else palette.canvas,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, if (selected) palette.indigo else palette.hairline),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(10.dp),
                         ) {
                             Text(
                                 text = format.label,
                                 style = MaterialTheme.typography.labelMedium.copy(
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 ),
-                                color = if (selected) palette.indigo else palette.ink,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
                         }
                     }
@@ -379,28 +370,26 @@ fun RhythmBridgeScreen(
                             Checkbox(
                                 checked = includeTracesInMarkdown,
                                 onCheckedChange = { includeTracesInMarkdown = it },
-                                colors = CheckboxDefaults.colors(checkedColor = palette.indigo),
                             )
                             Text(
                                 text = "Include AI classification trace reasoning",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = palette.ink,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
                     Surface(
-                        color = palette.canvas,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, palette.hairline),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = exportPreview.take(420) + if (exportPreview.length > 420) "\n..." else "",
                             style = MaterialTheme.typography.labelSmall,
-                            color = palette.graphite,
-                            modifier = Modifier.padding(10.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp),
                         )
                     }
 
@@ -415,16 +404,14 @@ fun RhythmBridgeScreen(
                                 clipboard.setPrimaryClip(ClipData.newPlainText("ScatterMaster Export", exportPreview))
                                 Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.indigo),
-                            shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.sheet)
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(6.dp))
-                            Text("Copy", color = palette.sheet)
+                            Text("Copy")
                         }
 
-                        OutlinedButton(
+                        FilledTonalButton(
                             onClick = {
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
@@ -433,7 +420,6 @@ fun RhythmBridgeScreen(
                                 }
                                 context.startActivity(Intent.createChooser(shareIntent, "Share ScatterMaster export"))
                             },
-                            shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -445,7 +431,6 @@ fun RhythmBridgeScreen(
                             onClick = {
                                 createDocumentLauncher.launch("scattermaster-export.${selectedFormat.fileExtension}")
                             },
-                            shape = RoundedCornerShape(8.dp),
                         ) {
                             Icon(Icons.Rounded.SaveAlt, contentDescription = "Save file", modifier = Modifier.size(16.dp))
                         }
@@ -462,16 +447,14 @@ private fun StatCell(
     value: String,
     modifier: Modifier = Modifier,
 ) {
-    val palette = ScatterColors.palette
     Surface(
         modifier = modifier,
-        color = palette.canvas,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, palette.hairline),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
     ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            Text(text = value, style = MaterialTheme.typography.titleMedium, color = palette.ink)
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = palette.graphite)
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(text = value, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+            Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -481,7 +464,10 @@ private fun HourlyDistributionChart(
     analytics: TimeAnalyticsSummary,
     modifier: Modifier = Modifier,
 ) {
-    val palette = ScatterColors.palette
+    val axisColor = MaterialTheme.colorScheme.outlineVariant
+    val emptyBarColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val ritualColor = MaterialTheme.colorScheme.secondary
+    val rewardColor = MaterialTheme.colorScheme.tertiary
     val maxVal = (analytics.hourlyStats.maxOfOrNull { it.total } ?: 1).coerceAtLeast(1)
 
     Canvas(modifier = modifier) {
@@ -490,7 +476,7 @@ private fun HourlyDistributionChart(
         val baseLine = size.height - 2f
 
         drawLine(
-            color = palette.hairline,
+            color = axisColor,
             start = Offset(0f, baseLine),
             end = Offset(size.width, baseLine),
             strokeWidth = 1.5f,
@@ -500,7 +486,7 @@ private fun HourlyDistributionChart(
             val x = idx * barSlot + (barSlot - barWidth) / 2f
             if (stat.total == 0) {
                 drawRect(
-                    color = palette.inset,
+                    color = emptyBarColor,
                     topLeft = Offset(x, baseLine - 4f),
                     size = Size(barWidth, 4f),
                 )
@@ -511,14 +497,14 @@ private fun HourlyDistributionChart(
 
                 if (ritualH > 0f) {
                     drawRect(
-                        color = palette.ritualTeal,
+                        color = ritualColor,
                         topLeft = Offset(x, baseLine - ritualH),
                         size = Size(barWidth, ritualH),
                     )
                 }
                 if (rewardH > 0f) {
                     drawRect(
-                        color = palette.rewardBrass,
+                        color = rewardColor,
                         topLeft = Offset(x, baseLine - ritualH - rewardH),
                         size = Size(barWidth, rewardH),
                     )
