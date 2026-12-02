@@ -27,6 +27,7 @@ import android.os.VibratorManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import com.scattermaster.app.MainActivity
@@ -37,10 +38,12 @@ import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.TranscriptionMode
 import com.scattermaster.app.data.model.WakeListenMode
 import com.scattermaster.app.data.prefs.AppSettings
+import com.scattermaster.app.stt.KwsCrashGuard
 import com.scattermaster.app.stt.LocalModelCatalog
 import com.scattermaster.app.stt.LocalModelKind
 import com.scattermaster.app.stt.LocalModelManager
 import com.scattermaster.app.stt.LocalSpeechEngine
+import com.scattermaster.app.stt.SherpaKwsCatalog
 import com.scattermaster.app.stt.SherpaKwsInstaller
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -186,6 +189,8 @@ class VoiceWakeService : Service() {
         musicFocus = MusicFocusController(this)
         wavRecorder = AudioWavRecorder(this)
         kwsInstaller = SherpaKwsInstaller(this)
+        kwsInstaller.cleanupLegacyIncompatibleDirs()
+        KwsCrashGuard.recoverUncleanAbortIfAny(this)
         audioManager = getSystemService(AudioManager::class.java)
         setupMediaSession()
         val filter = IntentFilter().apply {
@@ -227,6 +232,12 @@ class VoiceWakeService : Service() {
             }
         }
 
+        val abortedModel = KwsCrashGuard.recoverUncleanAbortIfAny(this)
+        if (abortedModel != null) {
+            Log.e("VoiceWakeService", "Recovered from native KWS abort on $abortedModel; isolating model.")
+        }
+        val kwsBlocked = KwsCrashGuard.isBlocked(this, SherpaKwsCatalog.MODEL_ID)
+
         isServiceRunning = true
         _isRunning.value = true
         ensureForeground()
@@ -235,20 +246,29 @@ class VoiceWakeService : Service() {
         mainHandler.post(timedTickRunnable)
 
         serviceScope.launch {
-            if (!kwsInstaller.isInstalled()) {
+            if (kwsBlocked) {
                 VoiceWakeStateBus.update {
                     it.copy(
                         kwsModelReady = false,
-                        statusMessage = "Downloading 15 MB lock-screen KWS wake model...",
+                        statusMessage = "Offline lock-screen KWS incompatible on this runtime; using Screen-On wake",
                     )
                 }
-                kwsInstaller.installIfNeeded()
+            } else {
+                if (!kwsInstaller.isInstalled()) {
+                    VoiceWakeStateBus.update {
+                        it.copy(
+                            kwsModelReady = false,
+                            statusMessage = "Downloading ${SherpaKwsCatalog.ARCHIVE_MB_LABEL} lock-screen KWS wake model...",
+                        )
+                    }
+                    kwsInstaller.installIfNeeded()
+                }
+                val kwsOk = kwsInstaller.isInstalled() && !KwsCrashGuard.isBlocked(this@VoiceWakeService, SherpaKwsCatalog.MODEL_ID)
+                VoiceWakeStateBus.update { it.copy(kwsModelReady = kwsOk) }
             }
-            val kwsOk = kwsInstaller.isInstalled()
-            VoiceWakeStateBus.update { it.copy(kwsModelReady = kwsOk) }
             mainHandler.post { startWakeListeningLoop() }
         }
-        return START_STICKY
+        return if (kwsBlocked || abortedModel != null) START_NOT_STICKY else START_STICKY
     }
 
     private fun ensureForeground() {
@@ -380,7 +400,9 @@ class VoiceWakeService : Service() {
             WakeListenMode.ALWAYS_ARMED -> Unit
         }
 
-        if (kwsInstaller.isInstalled()) {
+        val kwsBlocked = KwsCrashGuard.isBlocked(this, SherpaKwsCatalog.MODEL_ID)
+        val kwsAllowed = !kwsBlocked && kwsInstaller.isInstalled()
+        if (kwsAllowed) {
             launchKwsEngine(settings, route)
         } else if (pm == null || pm.isInteractive) {
             mainHandler.post { launchFallbackWakeRecognizer(settings, route) }
@@ -388,13 +410,33 @@ class VoiceWakeService : Service() {
             VoiceWakeStateBus.update {
                 it.copy(
                     mode = VoiceWakeMode.UNAVAILABLE,
-                    statusMessage = "Install the 15 MB KWS model in Wake Settings to listen on lock screen.",
+                    kwsModelReady = false,
+                    statusMessage = if (kwsBlocked) {
+                        "Offline KWS incompatible on this ONNX runtime; Screen-On wake still active."
+                    } else {
+                        "Install the ${SherpaKwsCatalog.ARCHIVE_MB_LABEL} KWS model in Wake Settings to listen on lock screen."
+                    },
                 )
             }
         }
     }
 
     private fun launchKwsEngine(settings: AppSettings, route: AudioInputRoute) {
+        if (KwsCrashGuard.isBlocked(this, SherpaKwsCatalog.MODEL_ID)) {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm == null || pm.isInteractive) {
+                mainHandler.post { launchFallbackWakeRecognizer(settings, route) }
+            } else {
+                VoiceWakeStateBus.update {
+                    it.copy(
+                        mode = VoiceWakeMode.UNAVAILABLE,
+                        kwsModelReady = false,
+                        statusMessage = "Offline KWS incompatible on this ONNX runtime; Screen-On wake still active.",
+                    )
+                }
+            }
+            return
+        }
         stopWakeDetectors()
         refreshWakeLock()
         val phrases = listOf(settings.wakePhrase, "hey notepad", "hey notebook").distinct()
@@ -410,6 +452,9 @@ class VoiceWakeService : Service() {
         val engine = SherpaKwsWakeEngine(
             modelDir = kwsInstaller.modelDir(),
             phrases = phrases,
+            onBeforeNativeInit = { KwsCrashGuard.markPendingDecode(this, SherpaKwsCatalog.MODEL_ID) },
+            onDecodeHealthy = { KwsCrashGuard.markVerified(this, SherpaKwsCatalog.MODEL_ID) },
+            onCleanShutdown = { KwsCrashGuard.clearPending(this) },
             onWakeDetected = { matched ->
                 VoiceWakeStateBus.update { it.copy(lastHeardSnippet = matched) }
                 triggerDictationWindow(fromEarbudButton = false)

@@ -13,6 +13,8 @@ import com.scattermaster.app.data.local.ScatterDatabase
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.prefs.AppSettingsStore
 import com.scattermaster.app.ingest.MediaIngestionHelper
+import com.scattermaster.app.stt.KwsCrashGuard
+import com.scattermaster.app.stt.SherpaKwsInstaller
 import com.scattermaster.app.sync.AutoSyncScheduler
 import com.scattermaster.app.sync.GoogleOAuthDriveSync
 import kotlinx.coroutines.CoroutineScope
@@ -46,6 +48,8 @@ class ScatterMasterApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = AppSettingsStore(this)
+        SherpaKwsInstaller(this).cleanupLegacyIncompatibleDirs()
+        KwsCrashGuard.recoverUncleanAbortIfAny(this)
         database = ScatterDatabase.getInstance(this)
         repository = ScatterRepository(database.scatterDao(), settingsStore, appContext = this)
         mediaIngestionHelper = MediaIngestionHelper(this)

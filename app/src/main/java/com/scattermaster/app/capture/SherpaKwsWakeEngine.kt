@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
@@ -21,6 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SherpaKwsWakeEngine(
     private val modelDir: File,
     private val phrases: List<String> = SherpaKwsCatalog.DEFAULT_PHRASES,
+    private val onBeforeNativeInit: () -> Unit = {},
+    private val onDecodeHealthy: () -> Unit = {},
+    private val onCleanShutdown: () -> Unit = {},
     private val onWakeDetected: (matchedKeyword: String) -> Unit,
     private val onEngineError: (String) -> Unit,
 ) {
@@ -36,19 +40,28 @@ class SherpaKwsWakeEngine(
         thread = Thread({
             var audioRecord: AudioRecord? = null
             var kws: KeywordSpotter? = null
+            var decodedChunks = 0
+            var reportedHealthy = false
             try {
                 val keywordsFile = buildKeywordsFile(modelDir, phrases)
+                require(keywordsFile.exists() && keywordsFile.readText().isNotBlank()) {
+                    "No valid KWS keyword tokens encoded from tokens.txt"
+                }
+                val encoderFile = File(modelDir, SherpaKwsCatalog.ENCODER)
+                Log.i("SherpaKwsEngine", "Initializing KWS with ${encoderFile.name} (${encoderFile.length()} bytes)")
+                onBeforeNativeInit()
+
                 val config = KeywordSpotterConfig(
                     featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
                     modelConfig = OnlineModelConfig(
                         transducer = OnlineTransducerModelConfig(
-                            encoder = File(modelDir, SherpaKwsCatalog.ENCODER).absolutePath,
+                            encoder = encoderFile.absolutePath,
                             decoder = File(modelDir, SherpaKwsCatalog.DECODER).absolutePath,
                             joiner = File(modelDir, SherpaKwsCatalog.JOINER).absolutePath,
                         ),
                         tokens = File(modelDir, SherpaKwsCatalog.TOKENS).absolutePath,
                         numThreads = 1,
-                        modelType = "zipformer2",
+                        modelType = "",
                     ),
                     maxActivePaths = 4,
                     keywordsFile = keywordsFile.absolutePath,
@@ -91,11 +104,19 @@ class SherpaKwsWakeEngine(
                     stream.acceptWaveform(slice, SAMPLE_RATE)
                     while (kws.isReady(stream)) {
                         kws.decode(stream)
+                        decodedChunks++
+                        if (!reportedHealthy && decodedChunks >= HEALTHY_DECODE_THRESHOLD) {
+                            reportedHealthy = true
+                            Log.i("SherpaKwsEngine", "KWS decode healthy ($decodedChunks chunks)")
+                            onDecodeHealthy()
+                        }
                     }
                     val keyword = kws.getResult(stream).keyword.trim()
                     if (keyword.isNotEmpty()) {
+                        Log.i("SherpaKwsEngine", "Wake keyword matched: $keyword")
                         kws.reset(stream)
                         running.set(false)
+                        onCleanShutdown()
                         runCatching { rec.stop() }
                         runCatching { rec.release() }
                         audioRecord = null
@@ -105,12 +126,14 @@ class SherpaKwsWakeEngine(
                 }
                 runCatching { stream.release() }
             } catch (t: Throwable) {
+                Log.e("SherpaKwsEngine", "KWS engine error", t)
                 if (running.get()) {
                     running.set(false)
                     onEngineError(t.message ?: "KWS listener error")
                 }
             } finally {
                 running.set(false)
+                onCleanShutdown()
                 runCatching { audioRecord?.stop() }
                 runCatching { audioRecord?.release() }
                 runCatching { kws?.release() }
@@ -130,10 +153,12 @@ class SherpaKwsWakeEngine(
     companion object {
         private const val SAMPLE_RATE = 16_000
         private const val CHUNK_SAMPLES = 1600 // 100 ms
+        private const val HEALTHY_DECODE_THRESHOLD = 3
 
         /**
-         * Encodes configured wake phrases into SentencePiece BPE token space from `tokens.txt`
-         * so Sherpa KeywordSpotter recognizes `"hey notepad"` and `"hey notebook"`.
+         * Encodes configured wake phrases using `en.phone` ARPAbet pronunciation lexicon when
+         * present (e.g., `zh-en-3M-2025-12-20`), or falls back to SentencePiece BPE token space
+         * from `tokens.txt` so Sherpa KeywordSpotter recognizes `"hey notepad"` and `"hey notebook"`.
          */
         fun buildKeywordsFile(modelDir: File, phrases: List<String>): File {
             val tokensFile = File(modelDir, SherpaKwsCatalog.TOKENS)
@@ -144,12 +169,21 @@ class SherpaKwsWakeEngine(
 
             val normalized = phrases
                 .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
                 .plus(listOf("hey notepad", "hey notebook"))
                 .distinct()
 
-            val lines = normalized.mapNotNull { phrase ->
-                val encoded = encodeBpePhrase(phrase, tokenSet, maxLen)
-                if (encoded != null) "$encoded @$phrase" else null
+            val phoneFile = File(modelDir, SherpaKwsCatalog.EN_PHONE)
+            val lines = if (phoneFile.exists()) {
+                val lexicon = loadPhoneLexicon(phoneFile)
+                normalized.mapNotNull { phrase ->
+                    encodePhonePhrase(phrase, lexicon, tokenSet)
+                }
+            } else {
+                normalized.mapNotNull { phrase ->
+                    val encoded = encodeBpePhrase(phrase, tokenSet, maxLen)
+                    if (encoded != null && encoded.split(' ').all { it in tokenSet }) encoded else null
+                }
             }
 
             val outFile = File(modelDir, "scatter_keywords.txt")
@@ -159,6 +193,60 @@ class SherpaKwsWakeEngine(
             }
             val defaultKeywords = File(modelDir, SherpaKwsCatalog.KEYWORDS)
             return if (defaultKeywords.exists()) defaultKeywords else outFile.apply { writeText("") }
+        }
+
+        private fun loadPhoneLexicon(phoneFile: File): Map<String, List<String>> {
+            val map = HashMap<String, List<String>>(4096)
+            phoneFile.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty()) return@forEachLine
+                val parts = line.split(Regex("\\s+"))
+                if (parts.size >= 2) {
+                    val word = parts[0].uppercase()
+                    // Keep primary pronunciation only if multiple entries aren't present
+                    if (!word.contains("(")) {
+                        map.putIfAbsent(word, parts.drop(1))
+                    }
+                }
+            }
+            return map
+        }
+
+        private fun encodePhonePhrase(
+            phrase: String,
+            lexicon: Map<String, List<String>>,
+            tokenSet: Set<String>,
+        ): String? {
+            val words = phrase.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (words.isEmpty()) return null
+            val phones = mutableListOf<String>()
+            for (w in words) {
+                val upper = w.uppercase()
+                val direct = lexicon[upper]
+                if (direct != null) {
+                    phones += direct
+                } else {
+                    // Try two-part compound split (e.g., NOTEPAD -> NOTE + PAD)
+                    var splitFound: List<String>? = null
+                    for (cut in 2..(upper.length - 2)) {
+                        val left = lexicon[upper.substring(0, cut)]
+                        val right = lexicon[upper.substring(cut)]
+                        if (left != null && right != null) {
+                            splitFound = left + right
+                            break
+                        }
+                    }
+                    if (splitFound == null) return null
+                    phones += splitFound
+                }
+            }
+            if (phones.isEmpty() || !phones.all { it in tokenSet }) return null
+            val tag = phrase.uppercase().replace(Regex("[^A-Z0-9]+"), "_").trim('_')
+            return if (tag.isNotEmpty()) {
+                "${phones.joinToString(" ")} @$tag"
+            } else {
+                phones.joinToString(" ")
+            }
         }
 
         private fun encodeBpePhrase(phrase: String, vocab: Set<String>, maxTokenLen: Int): String? {

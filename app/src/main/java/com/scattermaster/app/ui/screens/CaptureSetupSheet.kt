@@ -394,7 +394,7 @@ fun CaptureSetupSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "Lock-screen KWS Model (15 MB): Installed",
+                                text = "Lock-screen KWS Model (32 MB): Installed",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.secondary,
                             )
@@ -410,7 +410,7 @@ fun CaptureSetupSheet(
                     else -> {
                         OutlinedButton(onClick = onInstallKwsWakeModel, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Text(" Install Lock-Screen \"Hey Notepad\" Model (15 MB)")
+                            Text(" Install Lock-Screen \"Hey Notepad\" Model (32 MB)")
                         }
                     }
                 }

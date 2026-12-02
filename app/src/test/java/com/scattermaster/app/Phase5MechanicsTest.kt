@@ -3,13 +3,19 @@ package com.scattermaster.app
 import com.scattermaster.app.ai.TranscriptRewordingEngine
 import com.scattermaster.app.capture.BubbleSnooze
 import com.scattermaster.app.capture.NativeContinuousSession
+import com.scattermaster.app.capture.SherpaKwsWakeEngine
 import com.scattermaster.app.capture.WakePhraseMatcher
+import com.scattermaster.app.stt.KwsCrashGuard
 import com.scattermaster.app.stt.LocalModelCatalog
 import com.scattermaster.app.stt.LocalModelKind
+import com.scattermaster.app.stt.SherpaKwsCatalog
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class Phase5MechanicsTest {
 
@@ -89,5 +95,82 @@ class Phase5MechanicsTest {
         val cheetahSpec = LocalModelCatalog.CURATED_MODELS.first { it.id == "cheetah-en" }
         assertEquals(LocalModelKind.PICOVOICE_CHEETAH, cheetahSpec.kind)
         assertTrue(cheetahSpec.trueStreaming)
+    }
+
+    @Test
+    fun `kws keyword file encoder writes only valid tokens without spaced at-tags`() {
+        val tempDir = createTempDirectory("kws_test").toFile()
+        try {
+            val tokens = listOf(
+                "<blk> 0",
+                "\u2581HE 1",
+                "Y 2",
+                "\u2581NOT 3",
+                "E 4",
+                "P 5",
+                "AD 6",
+                "B 7",
+                "O 8",
+                "K 9",
+            )
+            File(tempDir, "tokens.txt").writeText(tokens.joinToString("\n"))
+            val kwFile = SherpaKwsWakeEngine.buildKeywordsFile(tempDir, listOf("hey notepad", "hey notebook"))
+            val lines = kwFile.readLines().filter { it.isNotBlank() }
+            assertEquals(2, lines.size)
+            assertTrue(lines.none { it.contains("@") })
+            assertEquals("\u2581HE Y \u2581NOT E P AD", lines[0])
+            assertEquals("\u2581HE Y \u2581NOT E B O O K", lines[1])
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `kws keyword encoder uses en phone ARPAbet lexicon when present`() {
+        val tempDir = createTempDirectory("kws_phone_test").toFile()
+        try {
+            File(tempDir, "tokens.txt").writeText(
+                listOf("HH 1", "EY1 2", "N 3", "OW1 4", "T 5", "P 6", "AE1 7", "AE2 8", "D 9", "B 10", "UH1 11", "K 12")
+                    .joinToString("\n"),
+            )
+            File(tempDir, "en.phone").writeText(
+                listOf(
+                    "HEY HH EY1",
+                    "NOTE N OW1 T",
+                    "PAD P AE1 D",
+                    "BOOK B UH1 K",
+                    "NOTEPAD N OW1 T P AE2 D",
+                ).joinToString("\n"),
+            )
+            val kwFile = SherpaKwsWakeEngine.buildKeywordsFile(tempDir, listOf("hey notepad", "hey notebook"))
+            val lines = kwFile.readLines().filter { it.isNotBlank() }
+            assertEquals(2, lines.size)
+            assertEquals("HH EY1 N OW1 T P AE2 D @HEY_NOTEPAD", lines[0])
+            assertEquals("HH EY1 N OW1 T B UH1 K @HEY_NOTEBOOK", lines[1])
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `kws crash guard blocks model on unclean abort and preserves healthy models`() {
+        val idle = KwsCrashGuard.applyAbortRecovery(
+            pendingModelId = null,
+            existingBlocked = emptySet(),
+            existingVerified = setOf("other-ok-model"),
+        )
+        assertNull(idle.recoveredAbortModelId)
+        assertTrue(idle.blockedModels.isEmpty())
+        assertEquals(setOf("other-ok-model"), idle.verifiedModels)
+
+        val crashed = KwsCrashGuard.applyAbortRecovery(
+            pendingModelId = SherpaKwsCatalog.MODEL_ID,
+            existingBlocked = emptySet(),
+            existingVerified = setOf(SherpaKwsCatalog.MODEL_ID, "other-ok-model"),
+        )
+        assertEquals(SherpaKwsCatalog.MODEL_ID, crashed.recoveredAbortModelId)
+        assertTrue(SherpaKwsCatalog.MODEL_ID in crashed.blockedModels)
+        assertFalse(SherpaKwsCatalog.MODEL_ID in crashed.verifiedModels)
+        assertTrue("other-ok-model" in crashed.verifiedModels)
     }
 }
