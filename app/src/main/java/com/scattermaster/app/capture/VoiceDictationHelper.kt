@@ -84,7 +84,10 @@ class VoiceDictationHelper(
         return route
     }
 
-    fun startDictation(settings: AppSettings) {
+    fun startDictation(
+        settings: AppSettings,
+        playStartCueFirst: Boolean = true,
+    ) {
         activeSettings = settings
         stopDictation(cancelOnly = true)
         settledSegments.clear()
@@ -103,12 +106,12 @@ class VoiceDictationHelper(
             app != null &&
             LocalModelManager(context).isInstalled(selectedLocalSpec)
 
-        val cloudReady = settings.transcriptionApiKey.isNotBlank()
+        val cloudReady = settings.effectiveTranscriptionKeys().isNotEmpty()
 
         when {
             settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA &&
                 selectedLocalSpec?.kind == LocalModelKind.NATIVE_SPEECH_RECOGNIZER -> {
-                startNativeContinuousMode(settings)
+                startNativeContinuousMode(settings, playStartCueFirst)
             }
             settings.transcriptionMode == TranscriptionMode.LOCAL_SHERPA && localInstalled && selectedLocalSpec != null -> {
                 startSingleStreamWavWithEngine(
@@ -116,13 +119,15 @@ class VoiceDictationHelper(
                     engineBadge = "${selectedLocalSpec.name} (${if (selectedLocalSpec.trueStreaming) "True Streaming" else "On-Device WAV"})",
                     localSpec = selectedLocalSpec,
                     useCloud = false,
+                    playStartCueFirst = playStartCueFirst,
                 )
             }
             cloudReady -> {
+                val primaryKey = settings.effectiveTranscriptionKeys().first()
                 val badge = if (settings.transcriptionVerified && settings.transcriptionDetectedModel.isNotBlank()) {
                     "${settings.transcriptionDetectedProvider.displayName} · ${settings.transcriptionDetectedModel}"
                 } else {
-                    val p = DetectedApiProvider.detectForTranscription(settings.transcriptionApiKey)
+                    val p = DetectedApiProvider.detectForTranscription(primaryKey)
                     if (p != DetectedApiProvider.UNKNOWN) "${p.displayName} Cloud Live" else "Cloud Whisper Live"
                 }
                 startSingleStreamWavWithEngine(
@@ -130,27 +135,30 @@ class VoiceDictationHelper(
                     engineBadge = badge,
                     localSpec = null,
                     useCloud = true,
+                    playStartCueFirst = playStartCueFirst,
                 )
             }
             localInstalled && selectedLocalSpec != null -> {
                 if (selectedLocalSpec.kind == LocalModelKind.NATIVE_SPEECH_RECOGNIZER) {
-                    startNativeContinuousMode(settings)
+                    startNativeContinuousMode(settings, playStartCueFirst)
                 } else {
                     startSingleStreamWavWithEngine(
                         settings = settings,
                         engineBadge = "${selectedLocalSpec.name} (Offline Fallback)",
                         localSpec = selectedLocalSpec,
                         useCloud = false,
+                        playStartCueFirst = playStartCueFirst,
                     )
                 }
             }
             else -> {
-                startNativeContinuousMode(settings)
+                startNativeContinuousMode(settings, playStartCueFirst)
             }
         }
     }
 
     fun stopAndTranscribe() {
+        val hadActiveMic = wavRecorder.isRecording || nativeContinuousSession != null
         localLiveSession?.let { session ->
             session.finish()
             localLiveSession = null
@@ -162,12 +170,14 @@ class VoiceDictationHelper(
             nativeContinuousSession = null
             native.stop()
             cleanupAudioAndMusic()
+            triggerStopFeedbackAfterMicRelease()
             return
         }
 
         if (wavRecorder.isRecording) {
             val wavFile = wavRecorder.stop()
             cleanupAudioAndMusic()
+            triggerStopFeedbackAfterMicRelease()
             if (wavFile != null) {
                 finalizeSavedWav(wavFile, activeSettings, activeRoute)
             } else {
@@ -176,42 +186,21 @@ class VoiceDictationHelper(
             return
         }
         stopDictation(cancelOnly = false)
+        if (hadActiveMic) {
+            triggerStopFeedbackAfterMicRelease()
+        } else {
+            scope.launch {
+                HapticFeedbackHelper.playCueAndWait(context, activeSettings, isStop = true)
+            }
+        }
     }
 
-    /**
-     * Stops active recording and returns the preserved `.wav` + route + partial text so
-     * early closing / dismissal never discards recorded speech.
-     */
-    fun stopAndPreserveWavForBackground(): PreservedAudioResult? {
-        localLiveSession?.cancel()
-        localLiveSession = null
-        cloudLiveSession?.close()
-        cloudLiveSession = null
-
-        val nativeText = nativeContinuousSession?.let { session ->
-            nativeContinuousSession = null
-            session.stop()
+    private fun triggerStopFeedbackAfterMicRelease() {
+        val snapshot = activeSettings
+        scope.launch {
+            delay(175L)
+            HapticFeedbackHelper.playCueAndWait(context, snapshot, isStop = true)
         }
-
-        val wav = if (wavRecorder.isRecording) wavRecorder.stop() else null
-        fallbackRecognizer?.destroy()
-        fallbackRecognizer = null
-        cleanupAudioAndMusic()
-        _state.value = _state.value.copy(isListening = false, isTranscribing = false, amplitude = 0)
-
-        if (wav != null && wav.exists() && wav.length() > 16_000L) {
-            val partial = settledSegments.toString().ifBlank { _state.value.partialText }.trim()
-            return PreservedAudioResult(
-                wavFile = wav,
-                route = activeRoute,
-                partialFallback = WakePhraseMatcher.stripTrailingStopPhrase(partial, activeSettings.stopPhrase),
-            )
-        }
-        wav?.delete()
-        if (!nativeText.isNullOrBlank()) {
-            return PreservedAudioResult(wavFile = null, route = activeRoute, partialFallback = nativeText)
-        }
-        return null
     }
 
     fun stopDictation(cancelOnly: Boolean = true) {
@@ -230,8 +219,14 @@ class VoiceDictationHelper(
         _state.value = _state.value.copy(isListening = false, amplitude = 0)
     }
 
-    private fun startNativeContinuousMode(settings: AppSettings) {
+    private fun startNativeContinuousMode(
+        settings: AppSettings,
+        playStartCueFirst: Boolean = true,
+    ) {
         scope.launch {
+            if (playStartCueFirst) {
+                HapticFeedbackHelper.playCueAndWait(context, settings, isStop = false)
+            }
             if (settings.pauseMusicOnCapture) delay(120L)
             val route = audioRouting.activateVoiceRoute(settings.preferEarbudsMic)
             activeRoute = route
@@ -244,11 +239,13 @@ class VoiceDictationHelper(
                 },
                 onStopRequestedByVoice = { cleaned ->
                     cleanupAudioAndMusic()
+                    triggerStopFeedbackAfterMicRelease()
                     _state.value = _state.value.copy(isListening = false, partialText = "", amplitude = 0)
                     onFinalTranscript(cleaned, route, null, "Android Continuous SpeechRecognizer")
                 },
                 onStoppedFinal = { finalText ->
                     cleanupAudioAndMusic()
+                    triggerStopFeedbackAfterMicRelease()
                     _state.value = _state.value.copy(isListening = false, partialText = "", amplitude = 0)
                     onFinalTranscript(finalText, route, null, "Android Continuous SpeechRecognizer")
                 },
@@ -275,8 +272,12 @@ class VoiceDictationHelper(
         engineBadge: String,
         localSpec: com.scattermaster.app.stt.LocalModelSpec?,
         useCloud: Boolean,
+        playStartCueFirst: Boolean = true,
     ) {
         scope.launch {
+            if (playStartCueFirst) {
+                HapticFeedbackHelper.playCueAndWait(context, settings, isStop = false)
+            }
             if (settings.pauseMusicOnCapture) {
                 delay(150L)
             }
@@ -311,23 +312,22 @@ class VoiceDictationHelper(
 
                         override fun onClosed() {}
                     },
-                    context = context,
-                    picovoiceAccessKey = settings.picovoiceAccessKey,
                 )
                 localLiveSession = liveSession
                 onChunkCallback = { pcm, len -> liveSession.sendPcm16(pcm, len) }
             } else if (useCloud) {
+                val primaryKey = settings.effectiveTranscriptionKeys().firstOrNull().orEmpty()
                 val provider = if (settings.transcriptionDetectedProvider != DetectedApiProvider.UNKNOWN) {
                     settings.transcriptionDetectedProvider
                 } else {
-                    DetectedApiProvider.detectForTranscription(settings.transcriptionApiKey)
+                    DetectedApiProvider.detectForTranscription(primaryKey)
                 }
                 val model = settings.transcriptionDetectedModel.ifBlank {
                     cloudTranscriber.defaultModelFor(provider)
                 }
                 val liveCloud = cloudTranscriber.createChunkedLiveSession(
                     cacheDir = context.cacheDir,
-                    apiKey = settings.transcriptionApiKey,
+                    apiKey = primaryKey,
                     provider = provider,
                     model = model,
                     onLiveText = { combined ->
@@ -427,8 +427,6 @@ class VoiceDictationHelper(
                             spec = selectedLocalSpec,
                             modelDir = modelDir,
                             wavFile = wavFile,
-                            context = context,
-                            picovoiceAccessKey = settings.picovoiceAccessKey,
                         )
                     }.getOrElse { liveCandidate }
                 }
@@ -437,15 +435,17 @@ class VoiceDictationHelper(
                 if (finalClean.isNotBlank()) {
                     onFinalTranscript(finalClean, route, wavFile.absolutePath, "${selectedLocalSpec.name} (On-Device)")
                 } else {
-                    onFinalTranscript("", route, wavFile.absolutePath, "${selectedLocalSpec.name} (Audio Saved)")
+                    wavFile.delete()
+                    onFinalTranscript("", route, null, "${selectedLocalSpec.name} (Empty)")
                 }
                 return@launch
             }
 
-            if (settings.transcriptionApiKey.isNotBlank()) {
-                val res = cloudTranscriber.transcribeWithSingleKey(
+            val cloudKeys = settings.effectiveTranscriptionKeys()
+            if (cloudKeys.isNotEmpty()) {
+                val res = cloudTranscriber.transcribeWithFailover(
                     wavFile = wavFile,
-                    apiKey = settings.transcriptionApiKey,
+                    keys = cloudKeys,
                     verifiedProvider = settings.transcriptionDetectedProvider,
                     verifiedModel = settings.transcriptionDetectedModel,
                 )
@@ -453,29 +453,30 @@ class VoiceDictationHelper(
                 res.fold(
                     onSuccess = { cloud ->
                         val cleaned = WakePhraseMatcher.stripTrailingStopPhrase(cloud.text, settings.stopPhrase)
-                        onFinalTranscript(
-                            cleaned,
-                            route,
-                            wavFile.absolutePath,
-                            "${cloud.engine} (${cloud.model})",
-                        )
+                        if (cleaned.isNotBlank()) {
+                            onFinalTranscript(cleaned, route, wavFile.absolutePath, "${cloud.engine} (${cloud.model})")
+                        } else {
+                            wavFile.delete()
+                            onFinalTranscript("", route, null, "${cloud.engine} (Empty)")
+                        }
                     },
                     onFailure = { err ->
                         val fallbackLive = WakePhraseMatcher.stripTrailingStopPhrase(_state.value.partialText, settings.stopPhrase)
                         _state.value = _state.value.copy(errorMessage = err.message ?: "Cloud transcription failed")
-                        onFinalTranscript(
-                            fallbackLive,
-                            route,
-                            wavFile.absolutePath,
-                            "Raw WAV Saved (Cloud Retry Needed)",
-                        )
+                        if (fallbackLive.isNotBlank()) {
+                            onFinalTranscript(fallbackLive, route, wavFile.absolutePath, "Live Preview Saved (Cloud Failover Exhausted)")
+                        } else {
+                            wavFile.delete()
+                            onFinalTranscript("", route, null, "Transcription Failed")
+                        }
                     },
                 )
                 return@launch
             }
 
             _state.value = _state.value.copy(isTranscribing = false, errorMessage = "No transcription engine configured")
-            onFinalTranscript("", route, wavFile.absolutePath, "Raw WAV Saved (Configure Engine 1)")
+            wavFile.delete()
+            onFinalTranscript("", route, null, "Configure Engine 1")
         }
     }
 
@@ -493,10 +494,4 @@ class VoiceDictationHelper(
             musicFocus.releaseAndResumeIfNeeded(activeSettings.autoResumeMusicAfterCapture)
         }
     }
-
-    data class PreservedAudioResult(
-        val wavFile: File?,
-        val route: AudioInputRoute,
-        val partialFallback: String,
-    )
 }

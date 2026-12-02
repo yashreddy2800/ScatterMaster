@@ -3,13 +3,18 @@ package com.scattermaster.app.ingest
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.scattermaster.app.ai.CloudAudioTranscriber
 import com.scattermaster.app.data.model.CaptureSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -28,6 +33,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import okio.source
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 
 data class IngestedMediaResult(
@@ -121,45 +128,70 @@ class MediaIngestionHelper(private val context: Context) {
         val temperature: Double = 0.2,
     )
 
+    private val audioTranscriber by lazy { CloudAudioTranscriber() }
+
     suspend fun extractFromImageUri(
         uri: Uri,
-        geminiApiKey: String,
-        geminiModel: String,
+        geminiApiKey: String = "",
+        geminiModel: String = DEFAULT_GEMINI_MODEL,
         groqApiKey: String = "",
+        allKeys: List<String> = emptyList(),
     ): IngestedMediaResult = withContext(Dispatchers.IO) {
         val cleanModel = geminiModel.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
-        if (geminiApiKey.isNotBlank()) {
-            val geminiText = runCatching {
-                extractHandwritingWithGemini(uri, geminiApiKey.trim(), cleanModel)
-            }.getOrNull()?.takeIf { it.isNotBlank() }
+        val mergedKeys = (listOf(geminiApiKey, groqApiKey) + allKeys)
+            .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val geminiKeys = mergedKeys.filter { it.startsWith("AIza") }
+        val groqKeys = mergedKeys.filter { it.startsWith("gsk_") }
+        val openRouterKeys = mergedKeys.filter { it.startsWith("sk-or-") }
+        val openAiKeys = mergedKeys.filter { it.startsWith("sk-") && !it.startsWith("sk-or-") }
+        var lastCloudError: String? = null
 
+        for (gKey in geminiKeys) {
+            val attempt = runCatching { extractHandwritingWithGemini(uri, gKey, cleanModel) }
+            val geminiText = attempt.getOrNull()?.takeIf { it.isNotBlank() }
             if (geminiText != null) {
                 return@withContext IngestedMediaResult(
                     extractedText = geminiText,
                     source = CaptureSource.PHOTO_OCR,
-                    mediaSummary = "Gemini Photo Analysis (${geminiText.length} chars)",
+                    mediaSummary = "Gemini Vision (${geminiText.length} chars)",
                     engineLabel = "Gemini ($cleanModel)",
                 )
             }
+            lastCloudError = attempt.exceptionOrNull()?.message ?: lastCloudError
         }
 
-        if (groqApiKey.isNotBlank()) {
-            val groqText = runCatching {
-                val frameB64 = encodeUriImageAsBase64(uri)
-                analyzeFramesWithGroq(
-                    framesBase64 = listOf(frameB64),
-                    groqApiKey = groqApiKey.trim(),
-                    prompt = "Transcribe all handwritten or printed notes from this photo accurately. Preserve dates, times, daily rituals, or milestone reward ideas.",
-                )
-            }.getOrNull()?.takeIf { it.isNotBlank() }
-
-            if (groqText != null) {
-                return@withContext IngestedMediaResult(
-                    extractedText = groqText,
-                    source = CaptureSource.PHOTO_OCR,
-                    mediaSummary = "Groq Vision Photo (${groqText.length} chars)",
-                    engineLabel = "Groq Vision ($DEFAULT_GROQ_VISION_MODEL)",
-                )
+        val compatibleConfigs = buildList {
+            groqKeys.forEach { add(Triple("https://api.groq.com/openai/v1/chat/completions", DEFAULT_GROQ_VISION_MODEL, it) to "Groq Vision") }
+            openRouterKeys.forEach { add(Triple("https://openrouter.ai/api/v1/chat/completions", DEFAULT_OPENROUTER_VISION_MODEL, it) to "OpenRouter Vision") }
+            openAiKeys.forEach { add(Triple("https://api.openai.com/v1/chat/completions", DEFAULT_OPENAI_VISION_MODEL, it) to "OpenAI Vision") }
+        }
+        if (compatibleConfigs.isNotEmpty()) {
+            val frameB64 = runCatching { encodeUriImageAsBase64(uri) }.getOrNull()
+            if (frameB64 != null) {
+                val prompt = "Transcribe all handwritten or printed notes from this photo accurately. " +
+                    "Output each distinct bullet, task, habit, idea, or reward on its own clean line preserving dates."
+                for ((cfg, label) in compatibleConfigs) {
+                    val (endpoint, modelName, apiKey) = cfg
+                    val attempt = runCatching {
+                        analyzeFramesOpenAiCompatible(
+                            framesBase64 = listOf(frameB64),
+                            endpointUrl = endpoint,
+                            model = modelName,
+                            apiKey = apiKey,
+                            prompt = prompt,
+                        )
+                    }
+                    val text = attempt.getOrNull()?.takeIf { it.isNotBlank() }
+                    if (text != null) {
+                        return@withContext IngestedMediaResult(
+                            extractedText = text,
+                            source = CaptureSource.PHOTO_OCR,
+                            mediaSummary = "$label (${text.length} chars)",
+                            engineLabel = "$label ($modelName)",
+                        )
+                    }
+                    lastCloudError = attempt.exceptionOrNull()?.message ?: lastCloudError
+                }
             }
         }
 
@@ -168,13 +200,15 @@ class MediaIngestionHelper(private val context: Context) {
             textRecognizer.process(inputImage).await().text.trim()
         }.getOrDefault("")
 
+        val errHint = lastCloudError?.let { " · Engine 3: $it" }
+            ?: if (mergedKeys.isEmpty()) " · Add Engine 2/3 Vision key for handwriting accuracy" else ""
         val resolvedText = mlKitText.ifBlank {
-            "Notebook photo uploaded — no legible text auto-detected; add a quick summary here."
+            "Photo uploaded — no legible text detected offline$errHint. Type or paste notes below."
         }
         IngestedMediaResult(
             extractedText = resolvedText,
             source = CaptureSource.PHOTO_OCR,
-            mediaSummary = "Offline ML Kit OCR (${resolvedText.length} chars)",
+            mediaSummary = "Offline ML Kit OCR (${resolvedText.length} chars)$errHint",
             engineLabel = "On-Device ML Kit Fallback",
         )
     }
@@ -184,11 +218,14 @@ class MediaIngestionHelper(private val context: Context) {
         geminiApiKey: String = "",
         geminiModel: String = DEFAULT_GEMINI_MODEL,
         groqApiKey: String = "",
+        allKeys: List<String> = emptyList(),
+        transcriptionKeys: List<String> = emptyList(),
     ): IngestedMediaResult = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
         var durationMs = 0L
         var dateTag: String? = null
         var frameOcrText = ""
+        var lastCloudError: String? = null
 
         try {
             retriever.setDataSource(context, uri)
@@ -199,49 +236,108 @@ class MediaIngestionHelper(private val context: Context) {
             val durationLabel = "%02d:%02d".format(seconds / 60, seconds % 60)
 
             val cleanModel = geminiModel.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
-            if (geminiApiKey.isNotBlank()) {
-                val sizeBytes = queryFileSize(uri)
-                val cloudAnalysis = runCatching {
-                    if (sizeBytes in 1L..MAX_INLINE_VIDEO_BYTES.toLong()) {
-                        analyzeSmallVideoInlineWithGemini(uri, geminiApiKey.trim(), cleanModel, dateTag)
-                    } else {
-                        analyzeLargeVideoViaGeminiFilesApi(uri, sizeBytes, geminiApiKey.trim(), cleanModel, dateTag)
-                    }
-                }.getOrNull()?.takeIf { it.isNotBlank() }
+            val mergedKeys = (listOf(geminiApiKey, groqApiKey) + allKeys)
+                .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val geminiKeys = mergedKeys.filter { it.startsWith("AIza") }
+            val groqKeys = mergedKeys.filter { it.startsWith("gsk_") }
+            val openRouterKeys = mergedKeys.filter { it.startsWith("sk-or-") }
+            val openAiKeys = mergedKeys.filter { it.startsWith("sk-") && !it.startsWith("sk-or-") }
 
-                if (cloudAnalysis != null) {
-                    val viaLabel = if (sizeBytes > MAX_INLINE_VIDEO_BYTES) "Gemini Files API" else "Gemini Inline"
-                    return@withContext IngestedMediaResult(
-                        extractedText = cloudAnalysis,
-                        source = CaptureSource.VIDEO_NOTE,
-                        mediaSummary = "$viaLabel $durationLabel${dateTag?.let { " · $it" } ?: ""}",
-                        engineLabel = "Gemini Video ($cleanModel)",
-                    )
+            if (geminiKeys.isNotEmpty()) {
+                val sizeBytes = queryFileSize(uri)
+                for (gKey in geminiKeys) {
+                    val attempt = runCatching {
+                        if (sizeBytes in 1L..MAX_INLINE_VIDEO_BYTES.toLong()) {
+                            analyzeSmallVideoInlineWithGemini(uri, gKey, cleanModel, dateTag)
+                        } else {
+                            analyzeLargeVideoViaGeminiFilesApi(uri, sizeBytes, gKey, cleanModel, dateTag)
+                        }
+                    }
+                    val cloudAnalysis = attempt.getOrNull()?.takeIf { it.isNotBlank() }
+                    if (cloudAnalysis != null) {
+                        val viaLabel = if (sizeBytes > MAX_INLINE_VIDEO_BYTES) "Gemini Files API" else "Gemini Inline"
+                        return@withContext IngestedMediaResult(
+                            extractedText = cloudAnalysis,
+                            source = CaptureSource.VIDEO_NOTE,
+                            mediaSummary = "$viaLabel $durationLabel${dateTag?.let { " · $it" } ?: ""}",
+                            engineLabel = "Gemini Video ($cleanModel)",
+                        )
+                    }
+                    lastCloudError = attempt.exceptionOrNull()?.message ?: lastCloudError
                 }
             }
 
-            // Groq Hybrid Video Fallback (sampled keyframes -> Groq Vision qwen/qwen3.8-27b)
-            if (groqApiKey.isNotBlank()) {
-                val sampledFrames = extractRepresentativeFramesBase64(retriever, durationMs, count = 3)
+            // Hybrid pipeline for Groq / OpenRouter / OpenAI / audio track keys:
+            // Extract spoken audio track -> transcribe, and sample 4 keyframes -> Vision analysis.
+            val audioKeys = (transcriptionKeys + mergedKeys).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val extractedAudio = extractAudioTrackToCacheM4a(uri)
+            val spokenTranscript = try {
+                if (extractedAudio != null && audioKeys.isNotEmpty()) {
+                    audioTranscriber.transcribeWithFailover(
+                        wavFile = extractedAudio,
+                        keys = audioKeys,
+                    ).getOrNull()?.text?.trim()?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            } finally {
+                extractedAudio?.delete()
+            }
+
+            val compatibleConfigs = buildList {
+                groqKeys.forEach { add(Triple("https://api.groq.com/openai/v1/chat/completions", DEFAULT_GROQ_VISION_MODEL, it) to "Groq Vision") }
+                openRouterKeys.forEach { add(Triple("https://openrouter.ai/api/v1/chat/completions", DEFAULT_OPENROUTER_VISION_MODEL, it) to "OpenRouter Vision") }
+                openAiKeys.forEach { add(Triple("https://api.openai.com/v1/chat/completions", DEFAULT_OPENAI_VISION_MODEL, it) to "OpenAI Vision") }
+            }
+
+            var visualSummary: String? = null
+            var usedVisionEngine = ""
+            if (compatibleConfigs.isNotEmpty()) {
+                val sampledFrames = extractRepresentativeFramesBase64(retriever, durationMs, count = 4)
                 if (sampledFrames.isNotEmpty()) {
                     val dateHint = dateTag?.let { " (recorded $it)" }.orEmpty()
-                    val groqVideo = runCatching {
-                        analyzeFramesWithGroq(
-                            framesBase64 = sampledFrames,
-                            groqApiKey = groqApiKey.trim(),
-                            prompt = "These ${sampledFrames.size} sequential frames come from a $durationLabel video clip$dateHint. " +
-                                "Extract all visible handwritten/printed notes, summarize context, and preserve any dates, daily habits, or milestone rewards.",
-                        )
-                    }.getOrNull()?.takeIf { it.isNotBlank() }
-                    if (groqVideo != null) {
-                        return@withContext IngestedMediaResult(
-                            extractedText = groqVideo,
-                            source = CaptureSource.VIDEO_NOTE,
-                            mediaSummary = "Groq Frame Analysis (${sampledFrames.size} frames · $durationLabel)",
-                            engineLabel = "Groq Vision Hybrid ($DEFAULT_GROQ_VISION_MODEL)",
-                        )
+                    val prompt = "These ${sampledFrames.size} sequential frames come from a $durationLabel video clip$dateHint. " +
+                        "Extract any handwritten, whiteboard, or on-screen text and summarize key insights concisely."
+                    for ((cfg, label) in compatibleConfigs) {
+                        val (endpoint, modelName, apiKey) = cfg
+                        val attempt = runCatching {
+                            analyzeFramesOpenAiCompatible(
+                                framesBase64 = sampledFrames,
+                                endpointUrl = endpoint,
+                                model = modelName,
+                                apiKey = apiKey,
+                                prompt = prompt,
+                            )
+                        }
+                        val analysis = attempt.getOrNull()?.takeIf { it.isNotBlank() }
+                        if (analysis != null) {
+                            visualSummary = analysis
+                            usedVisionEngine = "$label ($modelName)"
+                            break
+                        }
+                        lastCloudError = attempt.exceptionOrNull()?.message ?: lastCloudError
                     }
                 }
+            }
+
+            val combinedHybrid = when {
+                !spokenTranscript.isNullOrBlank() && !visualSummary.isNullOrBlank() ->
+                    "Spoken audio:\n$spokenTranscript\n\nVisual frames:\n$visualSummary"
+                !spokenTranscript.isNullOrBlank() -> spokenTranscript
+                !visualSummary.isNullOrBlank() -> visualSummary
+                else -> null
+            }
+            if (combinedHybrid != null) {
+                val engineTitle = listOfNotNull(
+                    if (!spokenTranscript.isNullOrBlank()) "Audio STT" else null,
+                    usedVisionEngine.takeIf { it.isNotBlank() },
+                ).joinToString(" + ")
+                return@withContext IngestedMediaResult(
+                    extractedText = combinedHybrid,
+                    source = CaptureSource.VIDEO_NOTE,
+                    mediaSummary = "Hybrid Video Analysis · $durationLabel",
+                    engineLabel = engineTitle,
+                )
             }
 
             val keyFrame = retriever.getFrameAtTime(durationMs * 500L / 2L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -260,17 +356,19 @@ class MediaIngestionHelper(private val context: Context) {
         val seconds = (durationMs / 1000L).coerceAtLeast(1L)
         val durationLabel = "%02d:%02d".format(seconds / 60, seconds % 60)
         val datePrefix = dateTag?.let { "Recorded $it: " }.orEmpty()
+        val errHint = lastCloudError?.let { " (Engine 3 error: $it)" }
+            ?: " (Add an Engine 3 Gemini/Groq/OpenAI/OpenRouter key in Settings)"
         val body = if (frameOcrText.isNotBlank()) {
             "${datePrefix}Video note ($durationLabel) — extracted frame text: $frameOcrText"
         } else {
-            "${datePrefix}Video scatterfocus note ($durationLabel) — add spoken key takeaway"
+            "${datePrefix}Video note ($durationLabel) — no cloud Engine 3 analysis$errHint. Add or edit notes below."
         }
 
         IngestedMediaResult(
             extractedText = body,
             source = CaptureSource.VIDEO_NOTE,
-            mediaSummary = "Video $durationLabel${dateTag?.let { " · $it" } ?: ""}",
-            engineLabel = if (frameOcrText.isNotBlank()) "Offline Metadata + Frame OCR Fallback" else "Offline Video Metadata Fallback",
+            mediaSummary = "Video $durationLabel${lastCloudError?.let { " · $it" } ?: ""}",
+            engineLabel = if (frameOcrText.isNotBlank()) "Offline Frame OCR Fallback" else "Offline Metadata ($errHint)",
         )
     }
 
@@ -432,36 +530,97 @@ class MediaIngestionHelper(private val context: Context) {
         }
     }
 
-    private fun analyzeFramesWithGroq(
+    private fun analyzeFramesOpenAiCompatible(
         framesBase64: List<String>,
-        groqApiKey: String,
+        endpointUrl: String,
+        model: String,
+        apiKey: String,
         prompt: String,
     ): String {
         val parts = buildList {
             add(GroqVisionPart(type = "text", text = prompt))
-            framesBase64.take(3).forEach { b64 ->
+            framesBase64.take(4).forEach { b64 ->
                 add(GroqVisionPart(type = "image_url", image_url = GroqImageUrl(url = "data:image/jpeg;base64,$b64")))
             }
         }
         val payload = json.encodeToString(
             GroqVisionReq(
-                model = DEFAULT_GROQ_VISION_MODEL,
+                model = model,
                 messages = listOf(GroqVisionMessage(role = "user", content = parts)),
             ),
         )
         val req = Request.Builder()
-            .url("https://api.groq.com/openai/v1/chat/completions")
-            .addHeader("Authorization", "Bearer $groqApiKey")
+            .url(endpointUrl)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .apply {
+                if (endpointUrl.contains("openrouter.ai")) {
+                    addHeader("HTTP-Referer", "https://scattermaster.app")
+                    addHeader("X-Title", "ScatterMaster")
+                }
+            }
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
         return httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("Groq Vision HTTP ${resp.code}")
+            if (!resp.isSuccessful) error("$model HTTP ${resp.code}")
             val root = json.parseToJsonElement(resp.body.string()).jsonObject
             root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
                 ?.get("message")?.jsonObject
                 ?.get("content")?.jsonPrimitive?.content
                 ?.trim()
                 .orEmpty()
+        }
+    }
+
+    private fun extractAudioTrackToCacheM4a(uri: Uri): File? {
+        val outFile = File(context.cacheDir, "video_audio_${System.currentTimeMillis()}.m4a")
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        return try {
+            extractor.setDataSource(context, uri, null)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) return null
+            extractor.selectTrack(audioTrackIndex)
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val dstTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val bufferSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(64 * 1024)
+            } else {
+                256 * 1024
+            }
+            val buffer = ByteBuffer.allocate(bufferSize)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                info.offset = 0
+                info.size = extractor.readSampleData(buffer, 0)
+                if (info.size < 0) {
+                    info.size = 0
+                    break
+                }
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = extractor.sampleFlags
+                muxer.writeSampleData(dstTrack, buffer, info)
+                extractor.advance()
+            }
+            outFile.takeIf { it.exists() && it.length() > 128L }
+        } catch (_: Throwable) {
+            outFile.delete()
+            null
+        } finally {
+            runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
         }
     }
 
@@ -571,9 +730,27 @@ class MediaIngestionHelper(private val context: Context) {
     }
 
     companion object {
-        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
-        const val DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+        const val DEFAULT_OPENAI_VISION_MODEL = "gpt-4o-mini"
+        const val DEFAULT_OPENROUTER_VISION_MODEL = "google/gemini-2.0-flash-001"
         private const val MAX_INLINE_VIDEO_BYTES = 14 * 1024 * 1024
         private const val MAX_FILES_API_BYTES = 2L * 1024L * 1024L * 1024L
+
+        /**
+         * Splits extracted physical notebook page text or video notes into clean individual items
+         * when bullet markers or distinct non-empty lines exist.
+         */
+        fun splitNotebookItems(extracted: String): List<String> {
+            val rawLines = extracted.lines()
+                .map { line ->
+                    line.trim()
+                        .replace(Regex("^[-*•]+\\s+"), "")
+                        .replace(Regex("^\\d+[.)]\\s+"), "")
+                        .trim()
+                }
+                .filter { it.length >= 4 }
+            return if (rawLines.size >= 2) rawLines else listOf(extracted.trim()).filter { it.isNotEmpty() }
+        }
     }
 }

@@ -7,6 +7,7 @@ import com.scattermaster.app.ai.DateAndPlacementResolver
 import com.scattermaster.app.ai.DatePlacementResult
 import com.scattermaster.app.ai.OnDeviceHeuristicClassifier
 import com.scattermaster.app.ai.ScatterAiClassifier
+import com.scattermaster.app.ai.TranscriptRewordingEngine
 import com.scattermaster.app.data.local.CaptureEntryEntity
 import com.scattermaster.app.data.local.ClassificationTraceEntity
 import com.scattermaster.app.data.local.DailyRitualEntity
@@ -30,6 +31,7 @@ import com.scattermaster.app.data.model.RitualCheckStatus
 import com.scattermaster.app.data.model.TimeBlock
 import com.scattermaster.app.data.prefs.AppSettingsStore
 import com.scattermaster.app.sync.AutoSyncScheduler
+import com.scattermaster.app.sync.RewordRetryWorker
 import com.scattermaster.app.sync.SyncEnvelope
 import com.scattermaster.app.sync.SyncTombstone
 import kotlinx.coroutines.flow.Flow
@@ -67,7 +69,7 @@ class ScatterRepository(
     }
 
     fun previewClassification(rawText: String): ClassificationOutcome =
-        heuristicClassifier.classify(rawText)
+        heuristicClassifier.classify(rawText, settingsStore.settings.value)
 
     suspend fun previewDateAndPlacement(rawText: String): DatePlacementResult {
         val entries = dao.getAllCapturesWithTrace().map { it.entry.toDomain() }
@@ -75,6 +77,13 @@ class ScatterRepository(
         val rewards = dao.getAllRewards().map { it.toDomain() }
         return DateAndPlacementResolver.resolve(rawText, entries, rituals, rewards)
     }
+
+    data class PendingRewordReport(
+        val resolvedCount: Int,
+        val remainingPending: Int,
+    )
+
+    private val rewordingEngine by lazy { TranscriptRewordingEngine() }
 
     suspend fun captureThought(
         rawText: String,
@@ -88,6 +97,14 @@ class ScatterRepository(
         mediaSummary: String? = null,
         audioFilePath: String? = null,
         transcriptionEngine: String? = null,
+        rewordPending: Boolean = false,
+        rawUnrewordedText: String? = null,
+        syncedToNotebook: Boolean = false,
+        notebookPageRef: String? = null,
+        explicitLocalDate: String? = null,
+        explicitDayOfWeek: Int? = null,
+        unclassifiedTime: Boolean = false,
+        extraTags: List<String> = emptyList(),
     ): CaptureWithTrace {
         val cleaned = rawText.trim()
         require(cleaned.isNotEmpty()) { "Captured thought cannot be blank" }
@@ -124,6 +141,11 @@ class ScatterRepository(
         val finalBucket = bucketOverride ?: outcome.bucket
         val overridden = bucketOverride != null && bucketOverride != outcome.bucket
 
+        val resolvedLocalDate = explicitLocalDate ?: zoned.toLocalDate().toString()
+        val resolvedHour = if (unclassifiedTime) -1 else zoned.hour
+        val resolvedDow = explicitDayOfWeek ?: zoned.dayOfWeek.value
+        val resolvedTimeBlock = if (unclassifiedTime) TimeBlock.UNCLASSIFIED else TimeBlock.fromHour(zoned.hour)
+        val mergedTags = (extraTags + outcome.suggestedTags).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val mergedRelatedIds = ((placement?.relatedEntryIds ?: emptyList()) + outcome.crossReferencedEntryIds).distinct()
 
         val entryEntity = CaptureEntryEntity(
@@ -131,16 +153,16 @@ class ScatterRepository(
             rawText = cleaned,
             createdAtEpochMs = effectiveEpochMs,
             updatedAtEpochMs = now,
-            localDate = zoned.toLocalDate().toString(),
-            hourOfDay = zoned.hour,
-            dayOfWeek = zoned.dayOfWeek.value,
-            timeBlock = TimeBlock.fromHour(zoned.hour),
+            localDate = resolvedLocalDate,
+            hourOfDay = resolvedHour,
+            dayOfWeek = resolvedDow,
+            timeBlock = resolvedTimeBlock,
             source = source,
             audioDeviceName = audioDeviceName,
             bucket = finalBucket,
-            tags = outcome.suggestedTags,
-            syncedToNotebook = false,
-            notebookPageRef = null,
+            tags = mergedTags,
+            syncedToNotebook = syncedToNotebook,
+            notebookPageRef = notebookPageRef,
             promotedRitualId = null,
             promotedRewardId = null,
             deviceOrigin = "Android",
@@ -148,6 +170,8 @@ class ScatterRepository(
             relatedEntryIds = mergedRelatedIds,
             audioFilePath = audioFilePath,
             transcriptionEngine = transcriptionEngine,
+            rewordPending = rewordPending,
+            rawUnrewordedText = rawUnrewordedText ?: if (rewordPending) cleaned else null,
         )
 
         val traceEntity = ClassificationTraceEntity(
@@ -167,20 +191,66 @@ class ScatterRepository(
             wasManuallyOverridden = overridden,
             overrideReason = if (overridden) (overrideReason ?: "Adjusted during capture") else null,
             overriddenAtEpochMs = if (overridden) now else null,
-            mentionedDateCue = placement?.mentionedDateCue,
-            dateResolutionSummary = placement?.dateResolutionSummary,
+            mentionedDateCue = placement?.mentionedDateCue ?: explicitLocalDate,
+            dateResolutionSummary = placement?.dateResolutionSummary
+                ?: explicitLocalDate?.let { "Date tag $it (time unclassified)" },
             placementSummary = placement?.placementSummary,
             crossReferencedEntryIds = outcome.crossReferencedEntryIds,
             crossReferenceSummary = outcome.crossReferenceSummary,
+            ideaScore = outcome.ideaScore,
+            gratitudeScore = outcome.gratitudeScore,
+            assignedBuckets = if (overridden) {
+                (listOf(finalBucket) + outcome.assignedBuckets.filter { it != BucketType.OTHERS && it != finalBucket }).distinct()
+            } else {
+                outcome.assignedBuckets
+            },
+            bucketSpans = outcome.bucketSpans,
         )
 
         dao.insertEntryWithTrace(entryEntity, traceEntity)
         appContext?.let { ctx ->
+            if (rewordPending) {
+                RewordRetryWorker.enqueue(ctx)
+            }
             if (settingsStore.settings.value.autoSyncOnCapture) {
                 AutoSyncScheduler.enqueueImmediateCaptureSync(ctx)
             }
         }
         return CaptureWithTrace(entryEntity.toDomain(), traceEntity.toDomain())
+    }
+
+    suspend fun retryPendingReword(entryId: String): Boolean {
+        val ctx = appContext ?: return false
+        val row = dao.getCaptureWithTrace(entryId) ?: return false
+        val sourceText = row.entry.rawUnrewordedText?.takeIf { it.isNotBlank() } ?: row.entry.rawText
+        val settings = settingsStore.settings.value
+        val result = rewordingEngine.polish(
+            context = ctx,
+            rawText = sourceText,
+            settings = settings,
+        )
+        if (!result.rewordSucceeded) return false
+        val updatedText = result.polishedText.trim().ifBlank { sourceText }
+        dao.updateRewordedEntryText(
+            entryId = entryId,
+            rawText = updatedText,
+            rewordPending = false,
+            updatedAt = System.currentTimeMillis(),
+        )
+        reclassifyWithCurrentAi(entryId)
+        return true
+    }
+
+    suspend fun processAllPendingRewords(): PendingRewordReport {
+        val pending = dao.getPendingRewordCaptures()
+        var resolved = 0
+        pending.forEach { row ->
+            if (retryPendingReword(row.entry.id)) {
+                resolved++
+            }
+        }
+        val remaining = dao.getPendingRewordCaptures().size
+        return PendingRewordReport(resolvedCount = resolved, remainingPending = remaining)
     }
 
     suspend fun reclassifyWithCurrentAi(entryId: String): CaptureWithTrace? {
@@ -233,6 +303,10 @@ class ScatterRepository(
             placementSummary = placement.placementSummary,
             crossReferencedEntryIds = outcome.crossReferencedEntryIds,
             crossReferenceSummary = outcome.crossReferenceSummary,
+            ideaScore = outcome.ideaScore,
+            gratitudeScore = outcome.gratitudeScore,
+            assignedBuckets = outcome.assignedBuckets,
+            bucketSpans = outcome.bucketSpans,
         )
         dao.insertEntryWithTrace(updatedEntry, updatedTrace)
         return CaptureWithTrace(updatedEntry.toDomain(), updatedTrace.toDomain())
@@ -264,11 +338,44 @@ class ScatterRepository(
         dao.updateEntryBucket(entryId, newBucket, now)
         val trace = row.trace
         if (trace != null) {
+            val updatedAssigned = (listOf(newBucket) + trace.assignedBuckets.filter { it != BucketType.OTHERS && it != newBucket }).distinct()
             dao.updateTrace(
                 trace.copy(
                     finalBucket = newBucket,
+                    assignedBuckets = updatedAssigned,
                     wasManuallyOverridden = newBucket != trace.initialBucket,
-                    overrideReason = reason?.takeIf { it.isNotBlank() } ?: "User reclassified in stream",
+                    overrideReason = reason?.takeIf { it.isNotBlank() } ?: "User reclassified in Notebook",
+                    overriddenAtEpochMs = now,
+                ),
+            )
+        }
+    }
+
+    suspend fun toggleAssignedBucket(
+        entryId: String,
+        bucket: BucketType,
+    ) {
+        val row = dao.getCaptureWithTrace(entryId) ?: return
+        val now = System.currentTimeMillis()
+        val trace = row.trace
+        val currentList = trace?.assignedBuckets?.ifEmpty { listOf(row.entry.bucket) } ?: listOf(row.entry.bucket)
+        val nextList = if (bucket == BucketType.OTHERS) {
+            listOf(BucketType.OTHERS)
+        } else if (bucket in currentList) {
+            val remaining = currentList.filter { it != bucket }
+            remaining.ifEmpty { listOf(BucketType.OTHERS) }
+        } else {
+            (currentList.filter { it != BucketType.OTHERS } + bucket).distinct()
+        }
+        val nextPrimary = nextList.first()
+        dao.updateEntryBucket(entryId, nextPrimary, now)
+        if (trace != null) {
+            dao.updateTrace(
+                trace.copy(
+                    finalBucket = nextPrimary,
+                    assignedBuckets = nextList,
+                    wasManuallyOverridden = nextList != listOf(trace.initialBucket),
+                    overrideReason = "Multi-bucket selection updated",
                     overriddenAtEpochMs = now,
                 ),
             )
@@ -494,7 +601,7 @@ class ScatterRepository(
     suspend fun buildSyncEnvelope(): SyncEnvelope {
         val rows = dao.getAllCapturesWithTrace()
         return SyncEnvelope(
-            schemaVersion = 1,
+            schemaVersion = 2,
             syncedAtEpochMs = System.currentTimeMillis(),
             originDevice = "Android",
             entries = rows.map { it.entry.toDomain() },
@@ -503,10 +610,12 @@ class ScatterRepository(
             checkIns = dao.getAllCheckIns().map { it.toDomain() },
             rewards = dao.getAllRewards().map { it.toDomain() },
             tombstones = dao.getAllTombstones().map { SyncTombstone(it.id, it.entityType, it.deletedAtEpochMs) },
+            syncedSettings = settingsStore.toSyncedSettings(),
         )
     }
 
     suspend fun applyMergedEnvelope(merged: SyncEnvelope) {
+        merged.syncedSettings?.let { settingsStore.applyRemoteSyncedSettings(it) }
         merged.tombstones.forEach { t ->
             dao.insertTombstone(SyncTombstoneEntity(t.id, t.entityType, t.deletedAtEpochMs))
             when (t.entityType) {

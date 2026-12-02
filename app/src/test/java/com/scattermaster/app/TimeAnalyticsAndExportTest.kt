@@ -71,7 +71,8 @@ class TimeAnalyticsAndExportTest {
         assertEquals(1, summary.voiceCaptures)
         assertEquals(2, summary.gestureCaptures)
         assertEquals(TimeBlock.MORNING, summary.peakTimeBlock)
-        assertEquals(3, summary.pendingNotebookCount)
+        assertEquals(1, summary.activeDaysCount)
+        assertEquals(1, summary.longestStreakDays)
     }
 
     @Test

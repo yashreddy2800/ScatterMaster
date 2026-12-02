@@ -102,7 +102,7 @@ fun RitualsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "1% daily rituals",
+                                text = "1% daily rituals (${rituals.size})",
                                 style = MaterialTheme.typography.headlineSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )

@@ -67,8 +67,6 @@ class LocalModelManager(private val context: Context) {
         val dir = modelDir(spec.id)
         if (!dir.exists()) return false
         return when {
-            spec.kind == LocalModelKind.PICOVOICE_CHEETAH ->
-                File(dir, LocalModelCatalog.CHEETAH_MODEL).exists()
             spec.files.isNotEmpty() -> spec.files
                 .filter { it.destName != LocalModelCatalog.VAD }
                 .all { File(dir, it.destName).exists() }

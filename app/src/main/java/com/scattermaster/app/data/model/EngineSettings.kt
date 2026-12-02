@@ -30,12 +30,34 @@ enum class FloatingBubbleStyle(val label: String, val subtitle: String) {
 }
 
 @Serializable
+enum class HapticIntensity(val label: String) {
+    SUBTLE("Subtle"),
+    CRISP("Crisp"),
+    STRONG("Strong"),
+}
+
+@Serializable
+enum class WakeTonePreset(val label: String, val subtitle: String) {
+    ASSISTANT_BLOOM("Assistant Bloom", "Warm rising 3-note harmonic chime like Google Assistant"),
+    GEMINI_SPARKLE("Gemini Sparkle", "Bright crystalline octave chime D5 → A5 → D6"),
+    SIRI_PULSE("Dual Pulse Tone", "Velvet low-to-mid tonal pulse F4 → C5"),
+    WARM_MARIMBA("Warm Marimba", "Soft wooden acoustic mallet strike G4 → B4"),
+    CRYSTAL_DROPLET("Crystal Droplet", "Clean high glass droplet chime A5 → E6"),
+    ZEN_BELL("Soft Zen Bell", "Gentle singing bowl resonance E5 / B4"),
+    STUDIO_SLATE("Studio Slate", "Crisp percussive production cue"),
+    SOFT_CHIME("Classic Soft Chime", "Warm balanced 2-note chime"),
+    CRISP_PING("Crisp Ping", "Short bright high-clarity confirmation ping"),
+    DOUBLE_BEEP("Double Beep", "Distinct quick two-beat beep"),
+    SILENT("Silent (Haptics Only)", "No sound cue — tactile vibration pulse only"),
+}
+
+@Serializable
 enum class DesignPreset(val label: String, val subtitle: String) {
-    MATERIAL_YOU("Material You", "Dynamic wallpaper palette (Android 12+)"),
-    EDITORIAL_IVORY("Editorial Ink & Ivory", "Calm journal surfaces & serif headers"),
-    BOTANICAL_SAGE("Botanical Sage & Teal", "Soft organic tonal green containers"),
-    MIDNIGHT_SLATE("Midnight Slate Expressive", "Deep slate indigo high-contrast containers"),
-    COMPACT_DENSE("Compact Ultra-Dense", "Tighter 4-8dp rows & maximum density"),
+    MATERIAL_YOU("Material You", "Dynamic wallpaper palette"),
+    EDITORIAL_IVORY("Editorial Ivory", "Calm paper & serif headers"),
+    BOTANICAL_SAGE("Botanical Sage", "Soft organic green surfaces"),
+    MIDNIGHT_SLATE("Midnight Slate", "Deep indigo high contrast"),
+    COMPACT_DENSE("Compact Dense", "Tight 4–8dp high density"),
 }
 
 @Serializable

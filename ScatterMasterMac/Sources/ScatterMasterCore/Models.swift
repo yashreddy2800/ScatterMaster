@@ -17,12 +17,90 @@ public enum ThemePreference: String, Codable, CaseIterable, Sendable {
 public enum BucketType: String, Codable, CaseIterable, Sendable {
     case dailyRitual = "DAILY_RITUAL"
     case milestoneReward = "MILESTONE_REWARD"
+    case highValueIdeas = "HIGH_VALUE_IDEAS"
+    case gratitude = "GRATITUDE"
+    case others = "OTHERS"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = BucketType(rawValue: raw) ?? .others
+    }
 
     public var displayName: String {
         switch self {
         case .dailyRitual: "Daily Ritual"
         case .milestoneReward: "Milestone Reward"
+        case .highValueIdeas: "High-Value Ideas"
+        case .gratitude: "Gratitude"
+        case .others: "Others"
         }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .dailyRitual: "Rituals"
+        case .milestoneReward: "Rewards"
+        case .highValueIdeas: "Ideas"
+        case .gratitude: "Gratitude"
+        case .others: "Others"
+        }
+    }
+}
+
+public struct BucketWordSpan: Codable, Identifiable, Equatable, Sendable {
+    public var bucket: BucketType
+    public var phrase: String
+    public var startIndex: Int
+    public var endIndex: Int
+    public var reason: String
+
+    public var id: String { "\(bucket.rawValue):\(startIndex):\(endIndex):\(phrase)" }
+
+    enum CodingKeys: String, CodingKey {
+        case bucket, phrase, startIndex, endIndex, reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        bucket = try c.decodeIfPresent(BucketType.self, forKey: .bucket) ?? .others
+        phrase = try c.decodeIfPresent(String.self, forKey: .phrase) ?? ""
+        startIndex = try c.decodeIfPresent(Int.self, forKey: .startIndex) ?? 0
+        endIndex = try c.decodeIfPresent(Int.self, forKey: .endIndex) ?? 0
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+    }
+
+    public init(bucket: BucketType, phrase: String, startIndex: Int, endIndex: Int, reason: String = "") {
+        self.bucket = bucket
+        self.phrase = phrase
+        self.startIndex = startIndex
+        self.endIndex = endIndex
+        self.reason = reason
+    }
+}
+
+public struct DecisionPromptSettings: Codable, Equatable, Sendable {
+    public var promptTemplate: String
+    public var dailyRitualDefinition: String
+    public var milestoneRewardDefinition: String
+    public var highValueIdeasDefinition: String
+    public var gratitudeDefinition: String
+    public var othersDefinition: String
+
+    public init(
+        promptTemplate: String = DecisionPromptConfig.defaultPromptTemplate,
+        dailyRitualDefinition: String = DecisionPromptConfig.defaultDailyRitualDef,
+        milestoneRewardDefinition: String = DecisionPromptConfig.defaultMilestoneRewardDef,
+        highValueIdeasDefinition: String = DecisionPromptConfig.defaultHighValueIdeasDef,
+        gratitudeDefinition: String = DecisionPromptConfig.defaultGratitudeDef,
+        othersDefinition: String = DecisionPromptConfig.defaultOthersDef
+    ) {
+        self.promptTemplate = promptTemplate
+        self.dailyRitualDefinition = dailyRitualDefinition
+        self.milestoneRewardDefinition = milestoneRewardDefinition
+        self.highValueIdeasDefinition = highValueIdeasDefinition
+        self.gratitudeDefinition = gratitudeDefinition
+        self.othersDefinition = othersDefinition
     }
 }
 
@@ -35,6 +113,7 @@ public enum CaptureSource: String, Codable, CaseIterable, Sendable {
     case gestureRight = "GESTURE_RIGHT"
     case quickTile = "QUICK_TILE"
     case manual = "MANUAL"
+    case physicalNote = "PHYSICAL_NOTE"
     case photoOcr = "PHOTO_OCR"
     case videoNote = "VIDEO_NOTE"
     case externalImport = "EXTERNAL_IMPORT"
@@ -50,6 +129,7 @@ public enum CaptureSource: String, Codable, CaseIterable, Sendable {
         case .gestureRight: "Bottom-Right Pull"
         case .quickTile: "Quick Tile"
         case .manual: "Notepad"
+        case .physicalNote: "Physical note"
         case .photoOcr: "Photo Import"
         case .videoNote: "Video Import"
         case .externalImport: "Text Import"
@@ -63,6 +143,7 @@ public enum CaptureSource: String, Codable, CaseIterable, Sendable {
 }
 
 public enum TimeBlock: String, Codable, CaseIterable, Sendable {
+    case unclassified = "UNCLASSIFIED"
     case dawn = "DAWN"
     case morning = "MORNING"
     case midday = "MIDDAY"
@@ -72,6 +153,7 @@ public enum TimeBlock: String, Codable, CaseIterable, Sendable {
 
     public var label: String {
         switch self {
+        case .unclassified: "Time Unclassified"
         case .dawn: "Dawn"
         case .morning: "Morning"
         case .midday: "Midday"
@@ -83,6 +165,7 @@ public enum TimeBlock: String, Codable, CaseIterable, Sendable {
 
     public var hoursLabel: String {
         switch self {
+        case .unclassified: "Date only"
         case .dawn: "04:00 - 06:59"
         case .morning: "07:00 - 11:59"
         case .midday: "12:00 - 13:59"
@@ -99,7 +182,8 @@ public enum TimeBlock: String, Codable, CaseIterable, Sendable {
         case 12...13: .midday
         case 14...17: .afternoon
         case 18...21: .evening
-        default: .lateNight
+        case 0...3, 22...23: .lateNight
+        default: .unclassified
         }
     }
 }
@@ -133,15 +217,48 @@ public enum RewardStatus: String, Codable, CaseIterable, Sendable {
 }
 
 public enum NotebookExportFormat: String, CaseIterable, Sendable {
-    case plainTextDigest = "Notebook Digest (.txt)"
+    case fullJson = "Native JSON (.json)"
+    case jsonLines = "JSON Lines (.jsonl)"
+    case csvSpreadsheet = "CSV Spreadsheet (.csv)"
     case structuredMarkdown = "Structured Markdown (.md)"
-    case fullJson = "Full AI Analysis (.json)"
+    case plainTextDigest = "Plain Text Digest (.txt)"
 
     public var fileExtension: String {
         switch self {
-        case .plainTextDigest: "txt"
-        case .structuredMarkdown: "md"
         case .fullJson: "json"
+        case .jsonLines: "jsonl"
+        case .csvSpreadsheet: "csv"
+        case .structuredMarkdown: "md"
+        case .plainTextDigest: "txt"
+        }
+    }
+}
+
+public enum ExportDatePreset: String, CaseIterable, Sendable, Identifiable {
+    case all = "All"
+    case last30Days = "Last 30 Days"
+    case last7Days = "Last 7 Days"
+    case today = "This Day"
+    case previousDay = "Previous Day"
+    case customRange = "Custom Range"
+
+    public var id: String { rawValue }
+}
+
+public enum AnalyticsTimeScope: String, CaseIterable, Sendable, Identifiable {
+    case allTime = "All Time"
+    case thirtyDays = "30 Days"
+    case sevenDays = "7 Days"
+    case today = "Today"
+
+    public var id: String { rawValue }
+
+    public var daysBack: Int? {
+        switch self {
+        case .allTime: nil
+        case .thirtyDays: 30
+        case .sevenDays: 7
+        case .today: 1
         }
     }
 }
@@ -168,6 +285,10 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
     public var placementSummary: String?
     public var crossReferencedEntryIds: [String]
     public var crossReferenceSummary: String?
+    public var ideaScore: Float
+    public var gratitudeScore: Float
+    public var assignedBuckets: [BucketType]
+    public var bucketSpans: [BucketWordSpan]
 
     enum CodingKeys: String, CodingKey {
         case id, entryId, engine, modelVersion, initialBucket, finalBucket, confidence
@@ -175,6 +296,7 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         case classifiedAtEpochMs, wasManuallyOverridden, overrideReason, overriddenAtEpochMs
         case mentionedDateCue, dateResolutionSummary, placementSummary
         case crossReferencedEntryIds, crossReferenceSummary
+        case ideaScore, gratitudeScore, assignedBuckets, bucketSpans
     }
 
     public init(from decoder: Decoder) throws {
@@ -186,8 +308,8 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         initialBucket = try c.decode(BucketType.self, forKey: .initialBucket)
         finalBucket = try c.decode(BucketType.self, forKey: .finalBucket)
         confidence = try c.decode(Float.self, forKey: .confidence)
-        ritualScore = try c.decode(Float.self, forKey: .ritualScore)
-        rewardScore = try c.decode(Float.self, forKey: .rewardScore)
+        ritualScore = try c.decodeIfPresent(Float.self, forKey: .ritualScore) ?? 0
+        rewardScore = try c.decodeIfPresent(Float.self, forKey: .rewardScore) ?? 0
         matchedSignals = try c.decodeIfPresent([String].self, forKey: .matchedSignals) ?? []
         reasoningSummary = try c.decode(String.self, forKey: .reasoningSummary)
         latencyMs = try c.decode(Int64.self, forKey: .latencyMs)
@@ -200,6 +322,11 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         placementSummary = try c.decodeIfPresent(String.self, forKey: .placementSummary)
         crossReferencedEntryIds = try c.decodeIfPresent([String].self, forKey: .crossReferencedEntryIds) ?? []
         crossReferenceSummary = try c.decodeIfPresent(String.self, forKey: .crossReferenceSummary)
+        ideaScore = try c.decodeIfPresent(Float.self, forKey: .ideaScore) ?? 0
+        gratitudeScore = try c.decodeIfPresent(Float.self, forKey: .gratitudeScore) ?? 0
+        let decodedAssigned = try c.decodeIfPresent([BucketType].self, forKey: .assignedBuckets) ?? []
+        assignedBuckets = decodedAssigned.isEmpty ? [finalBucket] : decodedAssigned
+        bucketSpans = try c.decodeIfPresent([BucketWordSpan].self, forKey: .bucketSpans) ?? []
     }
 
     public init(
@@ -223,7 +350,11 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         dateResolutionSummary: String? = nil,
         placementSummary: String? = nil,
         crossReferencedEntryIds: [String] = [],
-        crossReferenceSummary: String? = nil
+        crossReferenceSummary: String? = nil,
+        ideaScore: Float = 0,
+        gratitudeScore: Float = 0,
+        assignedBuckets: [BucketType]? = nil,
+        bucketSpans: [BucketWordSpan] = []
     ) {
         self.id = id
         self.entryId = entryId
@@ -246,6 +377,11 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         self.placementSummary = placementSummary
         self.crossReferencedEntryIds = crossReferencedEntryIds
         self.crossReferenceSummary = crossReferenceSummary
+        self.ideaScore = ideaScore
+        self.gratitudeScore = gratitudeScore
+        let resolved = assignedBuckets ?? []
+        self.assignedBuckets = resolved.isEmpty ? [finalBucket] : resolved
+        self.bucketSpans = bucketSpans
     }
 }
 
@@ -271,6 +407,42 @@ public struct CaptureEntry: Codable, Identifiable, Equatable, Sendable {
     public var relatedEntryIds: [String]
     public var audioFilePath: String?
     public var transcriptionEngine: String?
+    public var rewordPending: Bool
+    public var rawUnrewordedText: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, rawText, createdAtEpochMs, updatedAtEpochMs, localDate, hourOfDay, dayOfWeek
+        case timeBlock, source, audioDeviceName, bucket, tags, syncedToNotebook, notebookPageRef
+        case promotedRitualId, promotedRewardId, deviceOrigin, mediaSummary, relatedEntryIds
+        case audioFilePath, transcriptionEngine, rewordPending, rawUnrewordedText
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        rawText = try c.decode(String.self, forKey: .rawText)
+        createdAtEpochMs = try c.decode(Int64.self, forKey: .createdAtEpochMs)
+        updatedAtEpochMs = try c.decode(Int64.self, forKey: .updatedAtEpochMs)
+        localDate = try c.decode(String.self, forKey: .localDate)
+        hourOfDay = try c.decode(Int.self, forKey: .hourOfDay)
+        dayOfWeek = try c.decode(Int.self, forKey: .dayOfWeek)
+        timeBlock = try c.decode(TimeBlock.self, forKey: .timeBlock)
+        source = try c.decode(CaptureSource.self, forKey: .source)
+        audioDeviceName = try c.decodeIfPresent(String.self, forKey: .audioDeviceName)
+        bucket = try c.decode(BucketType.self, forKey: .bucket)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        syncedToNotebook = try c.decodeIfPresent(Bool.self, forKey: .syncedToNotebook) ?? false
+        notebookPageRef = try c.decodeIfPresent(String.self, forKey: .notebookPageRef)
+        promotedRitualId = try c.decodeIfPresent(String.self, forKey: .promotedRitualId)
+        promotedRewardId = try c.decodeIfPresent(String.self, forKey: .promotedRewardId)
+        deviceOrigin = try c.decodeIfPresent(String.self, forKey: .deviceOrigin) ?? "Android"
+        mediaSummary = try c.decodeIfPresent(String.self, forKey: .mediaSummary)
+        relatedEntryIds = try c.decodeIfPresent([String].self, forKey: .relatedEntryIds) ?? []
+        audioFilePath = try c.decodeIfPresent(String.self, forKey: .audioFilePath)
+        transcriptionEngine = try c.decodeIfPresent(String.self, forKey: .transcriptionEngine)
+        rewordPending = try c.decodeIfPresent(Bool.self, forKey: .rewordPending) ?? false
+        rawUnrewordedText = try c.decodeIfPresent(String.self, forKey: .rawUnrewordedText)
+    }
 
     public init(
         id: String,
@@ -293,7 +465,9 @@ public struct CaptureEntry: Codable, Identifiable, Equatable, Sendable {
         mediaSummary: String? = nil,
         relatedEntryIds: [String] = [],
         audioFilePath: String? = nil,
-        transcriptionEngine: String? = nil
+        transcriptionEngine: String? = nil,
+        rewordPending: Bool = false,
+        rawUnrewordedText: String? = nil
     ) {
         self.id = id
         self.rawText = rawText
@@ -316,6 +490,8 @@ public struct CaptureEntry: Codable, Identifiable, Equatable, Sendable {
         self.relatedEntryIds = relatedEntryIds
         self.audioFilePath = audioFilePath
         self.transcriptionEngine = transcriptionEngine
+        self.rewordPending = rewordPending
+        self.rawUnrewordedText = rawUnrewordedText
     }
 }
 
@@ -448,6 +624,79 @@ public struct SyncTombstone: Codable, Equatable, Sendable {
     }
 }
 
+public struct SyncedUserSettings: Codable, Equatable, Sendable {
+    public var updatedAtEpochMs: Int64
+    public var themePreference: String
+    public var designPreset: String
+    public var defaultNotebookPage: String
+    public var wakePhrase: String
+    public var stopPhrase: String
+    public var rewordingEnabled: Bool
+    public var rewordingCustomPrompt: String
+    public var autoSaveHandsFreeEnabled: Bool
+    public var aiDetectedProvider: String
+    public var aiSelectedModel: String
+    public var aiAvailableModels: [String]
+    public var aiVerified: Bool
+    public var aiApiKeys: [String]
+    public var transcriptionApiKeys: [String]
+    public var visionApiKeys: [String]
+    public var decisionPromptTemplate: String
+    public var dailyRitualDefinition: String
+    public var milestoneRewardDefinition: String
+    public var highValueIdeasDefinition: String
+    public var gratitudeDefinition: String
+    public var othersDefinition: String
+
+    public init(
+        updatedAtEpochMs: Int64 = 0,
+        themePreference: String = "SYSTEM",
+        designPreset: String = "MATERIAL_YOU",
+        defaultNotebookPage: String = "",
+        wakePhrase: String = "hey notepad, hey notebook",
+        stopPhrase: String = "stop notepad, stop notebook",
+        rewordingEnabled: Bool = true,
+        rewordingCustomPrompt: String = "",
+        autoSaveHandsFreeEnabled: Bool = true,
+        aiDetectedProvider: String = "UNKNOWN",
+        aiSelectedModel: String = "",
+        aiAvailableModels: [String] = [],
+        aiVerified: Bool = false,
+        aiApiKeys: [String] = [],
+        transcriptionApiKeys: [String] = [],
+        visionApiKeys: [String] = [],
+        decisionPromptTemplate: String = "",
+        dailyRitualDefinition: String = "",
+        milestoneRewardDefinition: String = "",
+        highValueIdeasDefinition: String = "",
+        gratitudeDefinition: String = "",
+        othersDefinition: String = ""
+    ) {
+        self.updatedAtEpochMs = updatedAtEpochMs
+        self.themePreference = themePreference
+        self.designPreset = designPreset
+        self.defaultNotebookPage = defaultNotebookPage
+        self.wakePhrase = wakePhrase
+        self.stopPhrase = stopPhrase
+        self.rewordingEnabled = rewordingEnabled
+        self.rewordingCustomPrompt = rewordingCustomPrompt
+        self.autoSaveHandsFreeEnabled = autoSaveHandsFreeEnabled
+        self.aiDetectedProvider = aiDetectedProvider
+        self.aiSelectedModel = aiSelectedModel
+        self.aiAvailableModels = aiAvailableModels
+        self.aiVerified = aiVerified
+        self.aiApiKeys = aiApiKeys
+        self.transcriptionApiKeys = transcriptionApiKeys
+        self.visionApiKeys = visionApiKeys
+        self.decisionPromptTemplate = decisionPromptTemplate
+        self.dailyRitualDefinition = dailyRitualDefinition
+        self.milestoneRewardDefinition = milestoneRewardDefinition
+        self.highValueIdeasDefinition = highValueIdeasDefinition
+        self.gratitudeDefinition = gratitudeDefinition
+        self.othersDefinition = othersDefinition
+    }
+}
+
 public struct SyncEnvelope: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var syncedAtEpochMs: Int64
@@ -458,9 +707,28 @@ public struct SyncEnvelope: Codable, Equatable, Sendable {
     public var checkIns: [RitualCheckIn]
     public var rewards: [MilestoneReward]
     public var tombstones: [SyncTombstone]
+    public var syncedSettings: SyncedUserSettings?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, syncedAtEpochMs, originDevice, entries, traces, rituals, checkIns, rewards, tombstones, syncedSettings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        syncedAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .syncedAtEpochMs) ?? 0
+        originDevice = try c.decodeIfPresent(String.self, forKey: .originDevice) ?? "Android"
+        entries = try c.decodeIfPresent([CaptureEntry].self, forKey: .entries) ?? []
+        traces = try c.decodeIfPresent([ClassificationTrace].self, forKey: .traces) ?? []
+        rituals = try c.decodeIfPresent([DailyRitual].self, forKey: .rituals) ?? []
+        checkIns = try c.decodeIfPresent([RitualCheckIn].self, forKey: .checkIns) ?? []
+        rewards = try c.decodeIfPresent([MilestoneReward].self, forKey: .rewards) ?? []
+        tombstones = try c.decodeIfPresent([SyncTombstone].self, forKey: .tombstones) ?? []
+        syncedSettings = try c.decodeIfPresent(SyncedUserSettings.self, forKey: .syncedSettings)
+    }
 
     public init(
-        schemaVersion: Int = 1,
+        schemaVersion: Int = 2,
         syncedAtEpochMs: Int64,
         originDevice: String,
         entries: [CaptureEntry] = [],
@@ -468,7 +736,8 @@ public struct SyncEnvelope: Codable, Equatable, Sendable {
         rituals: [DailyRitual] = [],
         checkIns: [RitualCheckIn] = [],
         rewards: [MilestoneReward] = [],
-        tombstones: [SyncTombstone] = []
+        tombstones: [SyncTombstone] = [],
+        syncedSettings: SyncedUserSettings? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.syncedAtEpochMs = syncedAtEpochMs
@@ -479,6 +748,7 @@ public struct SyncEnvelope: Codable, Equatable, Sendable {
         self.checkIns = checkIns
         self.rewards = rewards
         self.tombstones = tombstones
+        self.syncedSettings = syncedSettings
     }
 }
 

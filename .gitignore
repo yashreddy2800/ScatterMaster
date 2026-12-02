@@ -11,6 +11,8 @@ local.properties
 *.keystore
 keystore.properties
 captures/
+screenshots/
+oauth.local.json
 
 # SwiftPM / macOS
 ScatterMasterMac/.build/

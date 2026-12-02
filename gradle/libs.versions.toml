@@ -16,8 +16,8 @@ mlkitTextRecognition = "16.0.1"
 litertLm = "0.20.0"
 mlkitGenaiPrompt = "1.0.0-beta5"
 commonsCompress = "1.27.1"
-picovoiceCheetah = "4.3.1"
 workRuntime = "2.10.0"
+playServicesAuth = "21.3.0"
 junit5 = "5.13.4"
 
 [libraries]
@@ -44,8 +44,8 @@ mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition"
 litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertLm" }
 mlkit-genai-prompt = { group = "com.google.mlkit", name = "genai-prompt", version.ref = "mlkitGenaiPrompt" }
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
-picovoice-cheetah = { group = "ai.picovoice", name = "cheetah-android", version.ref = "picovoiceCheetah" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntime" }
+play-services-auth = { group = "com.google.android.gms", name = "play-services-auth", version.ref = "playServicesAuth" }
 junit-jupiter-api = { group = "org.junit.jupiter", name = "junit-jupiter-api", version.ref = "junit5" }
 junit-jupiter-engine = { group = "org.junit.jupiter", name = "junit-jupiter-engine", version.ref = "junit5" }
 kotlin-test-junit5 = { group = "org.jetbrains.kotlin", name = "kotlin-test-junit5", version.ref = "kotlin" }

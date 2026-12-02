@@ -114,4 +114,16 @@ interface ScatterDao {
 
     @Query("SELECT COUNT(*) FROM capture_entries")
     suspend fun countEntries(): Int
+
+    @Transaction
+    @Query("SELECT * FROM capture_entries WHERE rewordPending = 1 ORDER BY createdAtEpochMs ASC")
+    suspend fun getPendingRewordCaptures(): List<CaptureWithTraceRow>
+
+    @Query("UPDATE capture_entries SET rawText = :rawText, rewordPending = :rewordPending, updatedAtEpochMs = :updatedAt WHERE id = :entryId")
+    suspend fun updateRewordedEntryText(
+        entryId: String,
+        rawText: String,
+        rewordPending: Boolean,
+        updatedAt: Long,
+    )
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,11 +30,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scattermaster.app.data.model.FloatingBubbleStyle
 import com.scattermaster.app.ui.theme.MdSpacing
@@ -49,6 +55,8 @@ fun BubbleStylePickerSection(
     onWakeSnoozedNow: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var sliderValue by remember(sizeDp) { mutableFloatStateOf(sizeDp.coerceIn(36f, 72f)) }
+
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -64,7 +72,7 @@ fun BubbleStylePickerSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Bubble size: ${sizeDp.toInt()} dp",
+                    text = "Bubble size: ${sliderValue.toInt()} dp",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 )
                 OutlinedButton(onClick = onWakeSnoozedNow) {
@@ -73,8 +81,9 @@ fun BubbleStylePickerSection(
             }
 
             Slider(
-                value = sizeDp.coerceIn(36f, 72f),
-                onValueChange = onSizeChange,
+                value = sliderValue,
+                onValueChange = { sliderValue = it },
+                onValueChangeFinished = { onSizeChange(sliderValue) },
                 valueRange = 36f..72f,
                 steps = 11,
             )
@@ -95,7 +104,8 @@ fun BubbleStylePickerSection(
                     val selected = style == selectedStyle
                     Surface(
                         modifier = Modifier
-                            .width(120.dp)
+                            .width(136.dp)
+                            .heightIn(min = 108.dp)
                             .clickable { onStyleSelect(style) },
                         color = if (selected) {
                             MaterialTheme.colorScheme.primaryContainer
@@ -105,11 +115,12 @@ fun BubbleStylePickerSection(
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         Column(
-                            modifier = Modifier.padding(10.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.Center,
                         ) {
                             BubbleMiniPreview(style = style)
+                            Spacer(modifier = Modifier.height(8.dp))
                             Text(
                                 text = style.label,
                                 style = MaterialTheme.typography.labelMedium.copy(
@@ -120,6 +131,8 @@ fun BubbleStylePickerSection(
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

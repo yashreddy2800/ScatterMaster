@@ -1,40 +1,42 @@
 # Changelog
 
-All notable changes to ScatterMaster are documented in this file.
+All notable pre-1.0 beta/feature builds of ScatterMaster are documented in this file.
+ScatterMaster is currently in active pre-1.0 feature development (`0.x` beta series — major `1.0.0` has not yet been formally released).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [1.4.0] - 2026-12-02
+## [0.7.0-beta.1] - 2026-12-03
 
 ### Added
-- **Two Separate Engines (Independent Keys & Verification)**:
-  - **Voice Transcription Engine (Android `"Hey Notepad"` & Floating Bubble)**: Choose between **Cloud Transcription** (`Paste Transcription API Key (Groq recommended)` with auto-detection, live chunked Groq streaming, and a real 16 kHz `.wav` audio test before revealing `Verified` status) and **Local On-Device Models**.
-  - **AI Classification & Cross-Referencing Engine (Android & macOS)**: Dedicated AI Engine key flow (Groq, Gemini, OpenAI, OpenRouter) with `/models` live model selection, verification test, and optional Android on-demand **Local LLM** (`System Gemini Nano` via ML Kit GenAI or `.litertlm` via LiteRT-LM with automatic unload).
-- **Multi-Node Cross-Referencing**: `CrossReferenceContextBuilder` supplies adjacent previous/forward timeline notes, topically matching notes, Daily Rituals, and Milestone Rewards so AI classification cites `crossReferencedEntryIds` and `crossReferenceSummary` in `ClassificationTrace`.
-- **Comprehensive & Dynamic Offline STT Catalog**: Integrated `sherpa-onnx` 1.13.3 + `onnxruntime` 1.24.3 with 27 curated models (Kroko Streaming, Streaming Zipformer/Paraformer, Moonshine, Parakeet TDT, Canary, SenseVoice, Dolphin, Whisper INT8) plus live refresh from `k2-fsa/sherpa-onnx` GitHub Releases (`asr-models`), displaying all 7 metadata attributes with zero pre-bundled weights.
-- **Floating Bubble Overlay, Assistant Role & 5-Second Review**: Added `ScatterAccessibilityService` movable floating capture bubble across apps and lit lock screen, `ScatterInteractionService` (`ROLE_ASSISTANT`) bottom-corner swipe, `"Stop Notepad"` / Stop-button recording lifecycle (no silence cutoff), 5-second editable countdown review (paused when typing/touching), DictateKeyboard-clean in-app Quick Notepad, and guided onboarding wizard.
+- **Multi-Date Structured Physical Note Parser (`Date: DD/MM/YY` + Numbered Pointers)**: Pasting structured physical notebook transcripts in Quick Notepad, Ingest, Mac Thought Stream, or Mac Thought Studio (`⌘N`) automatically splits each top-level pointer (`1.`, `2.`, ...) into individual notes anchored cleanly to their `Date:` header (`TimeBlock.UNCLASSIFIED`, `hourOfDay = -1`, tagged `Physical note`), while preserving sub-bullets (`a.`, `b.`, `- ...`) inside their parent note.
+- **Dedicated Analytics & Export Tabs (Android & macOS)**: Split `Analytics` (scoped filters `All Time` / `30 Days` / `7 Days` / `Today`, KPIs, category bars, 14-day trend, 24-hour circadian chart including `Swift Charts` on macOS, top tags, AI synthesis) and `Export` (`All`, `Last 30 Days`, `Last 7 Days`, `This Day`, `Previous Day`, `Custom Range` with native date pickers, `.json`, `.jsonl`, `.csv`, `.md`, `.txt`).
+- **Instant Bidirectional LAN & Google Drive Auto-Sync**: Added `AndroidLanSyncServer` (`_scattermaster-android._tcp.`, port `8766`) and macOS `AndroidPeerSyncClient` (`NWBrowser`) plus debounced auto-sync on captures, edits, deletions, rituals, rewards, and settings changes.
+- **macOS Thought Recording Studio (`⌘N`) & Engine 2/3 Parity**: Built dedicated composer tailored for **Spokenly (`NVIDIA Parakeet` on Apple Silicon)** with `MacRewordingEngine`, synced Engine 2 & Engine 3 multi-key failover pools, delete confirmation dialogs (`AlertDialog` / `.confirmationDialog`), and prompt-free `0600` local Application Support credential storage on macOS.
+- **Upgraded Engine 3 Multimodal Vision Pipeline**: Multi-key failover across Gemini (`AIza`), Groq (`gsk_`), OpenRouter (`sk-or-`), and OpenAI (`sk-`), plus Android video audio-track extraction (`MediaExtractor`/`MediaMuxer` → `CloudAudioTranscriber`) fused with 4-frame keyframe vision analysis.
 
-### Fixed
-- **Bottom Tabs Unblocked**: Removed `CornerPullContainer` from `MainActivity` so `Stream` and `Rhythm` bottom navigation tabs respond cleanly.
-- **Zero Placeholder Data**: Removed pre-seeded sample thoughts, rituals, and rewards from both Android (`ScatterDatabase` v4 migration) and macOS (`ScatterStore`).
-- **macOS Review Scope**: Dedicated `ScatterMasterMac` strictly to reviewing synced entries, habits, milestone rewards, and AI introspection (no `"Hey Notepad"` or transcription engine on Mac).
+### Removed
+- Removed legacy physical-notebook page reconciliation badges (`p. 20`, `"Log to notebook"`, `"Physical notebook bridge"`) and macOS Android Wake Phrase fields.
 
-## [1.3.0] - 2026-12-02
+## [0.6.0-beta] - 2026-12-02
 
 ### Added
-- **Resilient Wake & Automatic Music Pause**: `MusicFocusController` requests transient audio focus and dispatches media pause/play fallbacks when capture starts/ends; `WakePhraseMatcher` handles phonetic/noisy variants over music or distant mics.
-- **Raw WAV Recording & Playback**: `AudioWavRecorder` saves 16 kHz mono PCM16 `.wav` recordings (`filesDir/recordings/`) for spoken thoughts, with direct playback inside `TraceInspectorSheet`.
-- **Cloud-First Transcription & Earbud Routing**: `CloudAudioTranscriber` prioritizes Gemini 3 (`gemini-3.5-transcribe` via Interactions API and `gemini-3.5-flash` via `generateContent`) and optional OpenAI-compatible STT endpoints, retaining Android `SpeechRecognizer` as offline/no-key fallback; `AudioRoutingHelper` handles Bluetooth SCO/BLE communication routing asynchronously.
-- **Gemini 3 Multimodal Primary Engine**: Uploaded photos and videos (up to 14 MB inline) use Gemini 3 (`gemini-3.5-flash`) as primary analyzer across Android and macOS, with ML Kit / Apple Vision OCR as offline fallbacks.
-- **Documentation & GitHub Workflows**: Added `README.md`, `docs/SETUP_AND_SYNC.md`, `SECURITY.md`, `CONTRIBUTING.md`, `scripts/package_macos_app.sh`, and GitHub Actions CI + Release workflows.
+- Material 3 Expressive redesign, reliable lock-screen/screen-on voice wake latch, Bluetooth SCO-to-A2DP chime timing, Assistant full-screen edge glow, floating bubble static active colors, KWS startup crash circuit breaker (`KwsCrashGuard`), multi-key API failover executor, post-stop AI Rewording, Gemini Files API video support (up to 2 GB), and upfront Guided Setup Wizard.
 
-## [1.2.0] - 2026-12-02
+## [0.4.0-alpha] - 2026-12-02
 
 ### Added
-- **macOS Companion App (`ScatterMasterMac`)**: Native SwiftUI 3-pane desktop app with Menu Bar quick capture, Apple Vision OCR, AVFoundation video metadata extraction, and Light/Dark/System themes.
-- **Google Account OAuth 2.0 Sync**: PKCE OAuth 2.0 sync over Google Drive `appDataFolder` (`scattermaster_sync_v1.json`) with deterministic Last-Write-Wins + tombstone merging across Android and macOS.
-- **Date-Aware Multimedia & Text Ingestion**: `DateAndPlacementResolver` extracts explicit/relative dates and links incoming notes with existing captures, rituals, and rewards.
+- Separated Engine 1 (Speech Transcription: Cloud audio-probed + 27-model curated `Sherpa-ONNX` catalog + dynamic catalog refresh) and Engine 2 (Cloud AI + optional on-demand Gemini Nano / LiteRT-LM), multi-node timeline cross-referencing, movable accessibility floating capture bubble, 5-second editable review, and zero placeholder seed data.
 
-## [1.0.0] - 2026-12-02
+## [0.3.0-alpha] - 2026-12-02
 
 ### Added
-- Initial Android release: hands-free voice capture (`VoiceWakeService`), bottom-corner pull pop-up notepad (`CornerPullContainer`, `EdgeGestureOverlayService`, `QuickCaptureActivity`), explainable two-bucket AI classification with `ClassificationTrace`, Daily Rituals with end-of-day check-in, Milestone Rewards, 24-hour time analytics, and Physical Notebook Bridge export (`.txt`, `.md`, `.json`).
+- `MusicFocusController`, 16 kHz `.wav` recording (`AudioWavRecorder`) with trace playback, Bluetooth SCO/BLE routing (`AudioRoutingHelper`), `README.md`, `docs/SETUP_AND_SYNC.md`, `SECURITY.md`, `CONTRIBUTING.md`, `scripts/package_macos_app.sh`, and GitHub Actions CI + Release workflows.
+
+## [0.2.0-alpha] - 2026-12-02
+
+### Added
+- macOS companion app (`ScatterMasterMac`) 3-pane SwiftUI architecture, Menu Bar quick capture, Apple Vision OCR, AVFoundation metadata extraction, Google OAuth 2.0 PKCE + Drive `appDataFolder` sync, and `DateAndPlacementResolver`.
+
+## [0.1.0-alpha] - 2026-12-02
+
+### Added
+- Initial pre-1.0 Android prototype: hands-free voice capture (`VoiceWakeService`), explainable two-bucket AI classification with `ClassificationTrace`, Daily Rituals, Milestone Rewards, and time analytics.

@@ -3,25 +3,27 @@ package com.scattermaster.app
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
-import android.content.Intent
-import androidx.core.app.NotificationCompat
-import com.scattermaster.app.ai.CloudAudioTranscriber
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.content.IntentFilter
+import android.os.Build
 import com.scattermaster.app.ai.TranscriptRewordingEngine
+import com.scattermaster.app.capture.BluetoothWakeReceiver
 import com.scattermaster.app.data.ScatterRepository
 import com.scattermaster.app.data.local.ScatterDatabase
-import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.prefs.AppSettingsStore
 import com.scattermaster.app.ingest.MediaIngestionHelper
 import com.scattermaster.app.stt.KwsCrashGuard
 import com.scattermaster.app.stt.SherpaKwsInstaller
 import com.scattermaster.app.sync.AutoSyncScheduler
 import com.scattermaster.app.sync.GoogleOAuthDriveSync
+import com.scattermaster.app.sync.RewordRetryWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.io.File
 
 class ScatterMasterApp : Application() {
 
@@ -42,7 +44,6 @@ class ScatterMasterApp : Application() {
     lateinit var googleSync: GoogleOAuthDriveSync
         private set
 
-    val cloudTranscriber: CloudAudioTranscriber by lazy { CloudAudioTranscriber() }
     val rewordingEngine: TranscriptRewordingEngine by lazy { TranscriptRewordingEngine() }
 
     override fun onCreate() {
@@ -55,96 +56,12 @@ class ScatterMasterApp : Application() {
         mediaIngestionHelper = MediaIngestionHelper(this)
         googleSync = GoogleOAuthDriveSync(this, settingsStore)
         createNotificationChannels()
+        registerBluetoothWakeReceiver()
         AutoSyncScheduler.schedulePeriodic(this, settingsStore.settings.value.periodicSyncEnabled)
+        RewordRetryWorker.enqueue(this)
         appScope.launch {
             repository.ensureSeeded()
         }
-    }
-
-    /**
-     * Ensures early dismissal of an active capture overlay NEVER loses recorded audio:
-     * sends the finalized `.wav` through the Cloud Transcription API -> AI Rewording ->
-     * Cross-Referenced AI Classification, and preserves the raw WAV even if offline.
-     */
-    fun submitBackgroundCloudAudioCapture(
-        wavFile: File,
-        source: CaptureSource,
-        audioDeviceName: String?,
-        partialFallbackText: String = "",
-    ) {
-        if (!wavFile.exists() || wavFile.length() <= 16_000L) {
-            wavFile.delete()
-            return
-        }
-        appScope.launch {
-            val currentSettings = settingsStore.settings.value
-            val cloudKey = currentSettings.transcriptionApiKey.trim()
-                .ifBlank { currentSettings.geminiApiKey.trim() }
-
-            var transcriptText = ""
-            var sttEngine = "Raw WAV Saved (Cloud Retry Needed)"
-
-            if (cloudKey.isNotBlank()) {
-                val res = cloudTranscriber.transcribeWithSingleKey(
-                    wavFile = wavFile,
-                    apiKey = cloudKey,
-                    verifiedProvider = currentSettings.transcriptionDetectedProvider,
-                    verifiedModel = currentSettings.transcriptionDetectedModel,
-                )
-                res.fold(
-                    onSuccess = { cloud ->
-                        transcriptText = cloud.text.trim()
-                        sttEngine = "${cloud.engine} (${cloud.model}) · BgSave"
-                    },
-                    onFailure = {
-                        transcriptText = partialFallbackText.trim()
-                    },
-                )
-            } else {
-                transcriptText = partialFallbackText.trim()
-            }
-
-            val finalText = if (transcriptText.isNotBlank()) {
-                rewordingEngine.polish(
-                    context = this@ScatterMasterApp,
-                    rawText = transcriptText,
-                    settings = currentSettings,
-                ).polishedText
-            } else {
-                "Voice note saved (${wavFile.name}) — tap to transcribe or play raw WAV"
-            }
-
-            val saved = repository.captureThought(
-                rawText = finalText,
-                source = source,
-                audioDeviceName = audioDeviceName,
-                audioFilePath = wavFile.absolutePath,
-                transcriptionEngine = sttEngine,
-            )
-
-            postBackgroundSaveNotification(
-                title = "Background capture saved -> ${saved.entry.bucket.displayName}",
-                body = saved.entry.rawText,
-            )
-        }
-    }
-
-    private fun postBackgroundSaveNotification(title: String, body: String) {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        val openIntent = PendingIntent.getActivity(
-            this,
-            901,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val notification = NotificationCompat.Builder(this, CHANNEL_CAPTURE_FEEDBACK)
-            .setSmallIcon(R.drawable.ic_quick_capture_tile)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setAutoCancel(true)
-            .setContentIntent(openIntent)
-            .build()
-        manager.notify(4109, notification)
     }
 
     private fun createNotificationChannels() {
@@ -154,7 +71,7 @@ class ScatterMasterApp : Application() {
             "Hands-Free Voice Capture",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Persistent control for wake-phrase listening and lock-screen quick capture."
+            description = "Persistent listener control for Hey Notebook & Bubble capture."
         }
         val captureChannel = NotificationChannel(
             CHANNEL_CAPTURE_FEEDBACK,
@@ -163,12 +80,38 @@ class ScatterMasterApp : Application() {
         ).apply {
             description = "Quiet confirmations when a voice thought is saved and classified."
         }
+        val wakePopupChannel = NotificationChannel(
+            CHANNEL_WAKE_POPUP,
+            "Wake Word Lock-Screen Pop-Up",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Full-screen pop-up alert when Hey Notebook wakes your lock screen."
+            enableVibration(false)
+            setSound(null, null)
+        }
         manager.createNotificationChannel(voiceChannel)
         manager.createNotificationChannel(captureChannel)
+        manager.createNotificationChannel(wakePopupChannel)
+    }
+
+    private fun registerBluetoothWakeReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(BluetoothWakeReceiver(), filter, RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(BluetoothWakeReceiver(), filter)
+        }
     }
 
     companion object {
-        const val CHANNEL_VOICE_WAKE = "scatter_voice_wake"
-        const val CHANNEL_CAPTURE_FEEDBACK = "scatter_capture_feedback"
+        const val CHANNEL_VOICE_WAKE = "scattermaster_voice_wake"
+        const val CHANNEL_CAPTURE_FEEDBACK = "scattermaster_capture_feedback"
+        const val CHANNEL_WAKE_POPUP = "scattermaster_wake_popup"
     }
 }

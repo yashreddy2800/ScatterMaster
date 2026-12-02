@@ -11,11 +11,14 @@ data class RewordingResult(
     val rawText: String,
     val wasReworded: Boolean,
     val engineUsed: String,
+    val rewordSucceeded: Boolean = true,
+    val failureReason: String? = null,
 )
 
 /**
- * Post-stop AI transcript polisher: corrects punctuation, spelling, capitalization, and
- * contextually mistranscribed words BEFORE the 5-second editable user review, using Engine 2.
+ * Post-stop AI transcript polisher with multi-key failover rotation.
+ * If cloud rewording fails or times out, returns `rewordSucceeded = false` so callers can
+ * preserve the raw spoken transcript cleanly and queue background retry via WorkManager.
  */
 class TranscriptRewordingEngine(
     private val cloudAiClient: CloudAiClient = CloudAiClient(),
@@ -28,7 +31,7 @@ class TranscriptRewordingEngine(
     ): RewordingResult {
         val trimmed = rawText.trim()
         if (!settings.rewordingEnabled || trimmed.length < 4) {
-            return RewordingResult(trimmed, trimmed, wasReworded = false, engineUsed = "Disabled")
+            return RewordingResult(trimmed, trimmed, wasReworded = false, engineUsed = "Disabled", rewordSucceeded = true)
         }
 
         val customHint = settings.rewordingCustomPrompt.trim()
@@ -54,26 +57,47 @@ class TranscriptRewordingEngine(
             append(trimmed)
         }
 
-        val candidate = withTimeoutOrNull(9500L) {
+        var errorMsg: String? = null
+        var usedProvider = settings.aiDetectedProvider
+
+        val candidate: String? = withTimeoutOrNull(9500L) {
             when (settings.aiEngineMode) {
                 AiEngineMode.CLOUD_API -> {
-                    val key = settings.aiApiKey.trim().ifBlank { settings.geminiApiKey.trim() }
-                    if (key.isBlank()) null
-                    else {
-                        val provider = if (settings.aiDetectedProvider != DetectedApiProvider.UNKNOWN) {
-                            settings.aiDetectedProvider
-                        } else {
-                            DetectedApiProvider.detectForAi(key)
-                        }
-                        runCatching {
+                    val keys = settings.effectiveAiKeys()
+                    if (keys.isEmpty()) {
+                        errorMsg = "No AI API key configured"
+                        null
+                    } else {
+                        val failover = ApiKeyFailoverExecutor.execute(
+                            keys = keys,
+                            verifiedPrimaryProvider = settings.aiDetectedProvider,
+                            detectProvider = DetectedApiProvider::detectForAi,
+                        ) { key, provider, _ ->
+                            val modelForKey = if (provider == settings.aiDetectedProvider && settings.aiSelectedModel.isNotBlank()) {
+                                settings.aiSelectedModel
+                            } else if (provider == DetectedApiProvider.GEMINI) {
+                                settings.geminiModel.ifBlank { "gemini-2.5-flash" }
+                            } else {
+                                "llama-3.3-70b-versatile"
+                            }
                             cloudAiClient.completeText(
                                 apiKey = key,
                                 provider = provider,
-                                model = settings.aiSelectedModel,
+                                model = modelForKey,
                                 systemPrompt = systemPrompt,
                                 userPrompt = userPrompt,
                             )
-                        }.getOrNull()
+                        }
+                        failover.fold(
+                            onSuccess = {
+                                usedProvider = it.provider
+                                it.value
+                            },
+                            onFailure = { err ->
+                                errorMsg = err.message ?: "Cloud rewording failed"
+                                null
+                            },
+                        )
                     }
                 }
                 AiEngineMode.LOCAL_LLM -> {
@@ -84,9 +108,26 @@ class TranscriptRewordingEngine(
                             modelId = settings.selectedLocalLlmModelId,
                             prompt = "$systemPrompt\n\n$userPrompt",
                         )
-                    }.getOrNull()
+                    }.getOrElse { err ->
+                        errorMsg = err.message ?: "Local LLM rewording failed"
+                        null
+                    }
                 }
             }
+        } ?: run {
+            if (errorMsg == null) errorMsg = "Rewording request timed out"
+            null
+        }
+
+        if (candidate == null && errorMsg != null) {
+            return RewordingResult(
+                polishedText = trimmed,
+                rawText = trimmed,
+                wasReworded = false,
+                engineUsed = "Pending Reword (${errorMsg!!.take(40)})",
+                rewordSucceeded = false,
+                failureReason = errorMsg,
+            )
         }
 
         val sanitized = sanitizeOutput(candidate, trimmed)
@@ -98,8 +139,9 @@ class TranscriptRewordingEngine(
             engineUsed = when {
                 !changed -> "Raw preserved"
                 settings.aiEngineMode == AiEngineMode.LOCAL_LLM -> "Local LLM Rewording"
-                else -> "${settings.aiDetectedProvider.displayName} Rewording"
+                else -> "${usedProvider.displayName} Rewording"
             },
+            rewordSucceeded = true,
         )
     }
 
@@ -113,7 +155,6 @@ class TranscriptRewordingEngine(
                 clean = clean.substring(1, clean.length - 1).trim()
             }
             clean = clean.removePrefix("Cleaned transcript:").removePrefix("Transcript:").trim()
-            // Guard against hallucinated bloat or accidental truncation
             if (clean.isBlank() || clean.length > raw.length * 2.5 + 80 || clean.length < raw.length * 0.35) {
                 return raw
             }

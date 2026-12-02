@@ -7,7 +7,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -163,6 +166,62 @@ class AudioRoutingHelper(context: Context) {
             }
         }
         scoActivated = false
+    }
+
+    /**
+     * Opens a 16kHz mono PCM16 AudioRecord pinned to the preferred mic (`setPreferredDevice`),
+     * optionally activating Bluetooth SCO/communication routing for continuous wake-word engines.
+     */
+    @SuppressLint("MissingPermission")
+    fun openRoutedWakeRecorder(
+        preferEarbudsMic: Boolean,
+        useBluetoothScoForWake: Boolean,
+        sampleRate: Int = 16_000,
+        chunkSamples: Int = 1600,
+    ): Pair<AudioRecord, AudioInputRoute> {
+        val route = if (preferEarbudsMic && useBluetoothScoForWake) {
+            activateVoiceRoute(true)
+        } else {
+            detectPreferredInput(preferEarbudsMic)
+        }
+
+        val audioSource = if (preferEarbudsMic && useBluetoothScoForWake && route.isBluetoothRouted) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
+
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(chunkSamples * 2)
+
+        var rec = AudioRecord(
+            audioSource,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2,
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED && audioSource != MediaRecorder.AudioSource.MIC) {
+            runCatching { rec.release() }
+            rec = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2,
+            )
+        }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { rec.release() }
+            error("AudioRecord failed to initialize for wake detection")
+        }
+        if (route.deviceInfo != null) {
+            runCatching { rec.setPreferredDevice(route.deviceInfo) }
+        }
+        return rec to route
     }
 
     @Suppress("DEPRECATION")

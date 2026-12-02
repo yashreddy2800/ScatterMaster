@@ -1,9 +1,20 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+val defaultGoogleClientId = (localProps.getProperty("GOOGLE_ANDROID_CLIENT_ID") ?: "")
+    .trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.scattermaster.app"
@@ -13,10 +24,11 @@ android {
         applicationId = "com.scattermaster.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.5.1"
+        versionCode = 7
+        versionName = "0.7.0-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "DEFAULT_GOOGLE_CLIENT_ID", "\"$defaultGoogleClientId\"")
     }
 
     buildTypes {
@@ -72,8 +84,8 @@ dependencies {
     implementation(libs.litertlm.android)
     implementation(libs.mlkit.genai.prompt)
     implementation(libs.commons.compress)
-    implementation(libs.picovoice.cheetah)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.play.services.auth)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

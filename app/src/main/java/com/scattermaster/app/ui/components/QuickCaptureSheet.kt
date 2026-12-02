@@ -10,13 +10,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BluetoothAudio
@@ -55,8 +58,10 @@ import com.scattermaster.app.ScatterMasterApp
 import com.scattermaster.app.capture.VoiceDictationHelper
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.prefs.AppSettings
+import com.scattermaster.app.ingest.StructuredPhysicalNoteParser
 import com.scattermaster.app.ui.theme.MdSpacing
 import com.scattermaster.app.ui.theme.ScatterColors
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -79,6 +84,8 @@ fun QuickCaptureSheet(
         audioDevice: String?,
         audioFilePath: String?,
         transcriptionEngine: String?,
+        rewordPending: Boolean,
+        rawUnrewordedText: String?,
     ) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -94,6 +101,9 @@ fun QuickCaptureSheet(
     var savedAudioFilePath by remember { mutableStateOf<String?>(null) }
     var usedSttEngine by remember { mutableStateOf<String?>(null) }
     var isPolishingVoice by remember { mutableStateOf(false) }
+    var rewordPendingOnSave by remember { mutableStateOf(false) }
+    var rawTranscriptText by remember { mutableStateOf<String?>(null) }
+    var activeRewordJob by remember { mutableStateOf<Job?>(null) }
 
     val dictationHelper = remember {
         VoiceDictationHelper(context) { spoken, route, wavPath, engine ->
@@ -104,13 +114,18 @@ fun QuickCaptureSheet(
 
             if (app != null && appSettings.rewordingEnabled && spoken.trim().length >= 4) {
                 isPolishingVoice = true
-                scope.launch {
-                    val polished = app.rewordingEngine.polish(context, spoken, appSettings).polishedText
-                    noteText = if (noteText.isBlank()) polished else "${noteText.trimEnd()} $polished"
+                activeRewordJob?.cancel()
+                activeRewordJob = scope.launch {
+                    val res = app.rewordingEngine.polish(context, spoken, appSettings)
+                    noteText = if (noteText.isBlank()) res.polishedText else "${noteText.trimEnd()} ${res.polishedText}"
+                    rewordPendingOnSave = !res.rewordSucceeded
+                    rawTranscriptText = if (!res.rewordSucceeded) spoken else null
                     isPolishingVoice = false
                 }
             } else {
                 noteText = if (noteText.isBlank()) spoken else "${noteText.trimEnd()} $spoken"
+                rewordPendingOnSave = false
+                rawTranscriptText = null
             }
         }
     }
@@ -127,7 +142,10 @@ fun QuickCaptureSheet(
     }
 
     DisposableEffect(Unit) {
-        onDispose { dictationHelper.stopDictation(cancelOnly = true) }
+        onDispose {
+            activeRewordJob?.cancel()
+            dictationHelper.stopDictation(cancelOnly = true)
+        }
     }
 
     val clockLabel = remember { LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) }
@@ -140,7 +158,7 @@ fun QuickCaptureSheet(
         }
     }
 
-    val hasCloudKey = appSettings.transcriptionApiKey.isNotBlank()
+    val hasCloudKey = appSettings.effectiveTranscriptionKeys().isNotEmpty()
 
     Surface(
         modifier = modifier
@@ -322,14 +340,27 @@ fun QuickCaptureSheet(
                 )
             }
 
+            val detectedBatch = remember(noteText) { StructuredPhysicalNoteParser.parseIfStructured(noteText) }
+            if (detectedBatch != null) {
+                val dateCount = detectedBatch.map { it.localDate }.distinct().size
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Physical note · ${detectedBatch.size} thoughts across $dateCount date(s) (time unclassified)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+
             Spacer(modifier = Modifier.height(14.dp))
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 180.dp, max = 240.dp)
                     .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(tokens.cardRadius - 4.dp))
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(tokens.cardRadius - 4.dp))
-                    .padding(14.dp),
+                    .padding(14.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
                 if (noteText.isEmpty()) {
                     Text(
@@ -345,7 +376,7 @@ fun QuickCaptureSheet(
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(120.dp)
+                        .heightIn(min = 152.dp)
                         .focusRequester(focusRequester),
                 )
             }
@@ -372,13 +403,15 @@ fun QuickCaptureSheet(
                                 activeAudioDevice,
                                 savedAudioFilePath,
                                 usedSttEngine,
+                                rewordPendingOnSave,
+                                rawTranscriptText,
                             )
                         }
                     },
                     enabled = noteText.trim().isNotEmpty() && !dictationState.isTranscribing && !isPolishingVoice,
                     shape = RoundedCornerShape(14.dp),
                 ) {
-                    Text("Save & Classify")
+                    Text("Save & Classify", maxLines = 1)
                 }
             }
         }

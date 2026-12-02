@@ -4,20 +4,8 @@ import ScatterMasterCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-@Observable
-final class IngestViewState {
-    var textInput: String = ""
-    var source: CaptureSource = .externalImport
-    var mediaSummary: String? = nil
-    var engineLabel: String? = nil
-    var bucketOverride: BucketType? = nil
-    var isExtracting: Bool = false
-    var isTargeted: Bool = false
-    var showFileImporter: Bool = false
-}
-
 struct IngestView: View {
-    @ObservedObject var store: ScatterStore
+    @Bindable var store: ScatterStore
     var onImported: () -> Void
     @StateObject private var uiHolder = ObservableBox(IngestViewState())
 
@@ -27,7 +15,7 @@ struct IngestView: View {
 }
 
 private struct IngestBodyView: View {
-    @ObservedObject var store: ScatterStore
+    @Bindable var store: ScatterStore
     @Bindable var ui: IngestViewState
     var onImported: () -> Void
 
@@ -83,7 +71,7 @@ private struct IngestBodyView: View {
                             style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
                         )
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipShape(.rect(cornerRadius: 12))
                 .onDrop(of: [.fileURL, .image], isTargeted: $ui.isTargeted) { providers in
                     handleDrop(providers: providers)
                 }
@@ -100,7 +88,7 @@ private struct IngestBodyView: View {
                 if ui.isExtracting {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Extracting text and media timestamps...")
+                        Text("Extracting text and media timestamps…")
                             .foregroundStyle(ScatterTheme.graphite)
                     }
                 }
@@ -112,17 +100,16 @@ private struct IngestBodyView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(ScatterTheme.inset)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(.rect(cornerRadius: 6))
                 }
 
-                TextEditor(text: $ui.textInput)
+                TextField("Paste or review extracted text…", text: $ui.textInput, axis: .vertical)
+                    .lineLimit(5...12)
                     .font(.body)
-                    .scrollContentBackground(.hidden)
                     .padding(10)
-                    .frame(minHeight: 130)
                     .background(ScatterTheme.sheet)
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(ScatterTheme.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(.rect(cornerRadius: 10))
 
                 if let cls = classification, let plc = placement {
                     VStack(alignment: .leading, spacing: 10) {
@@ -137,35 +124,24 @@ private struct IngestBodyView: View {
                             .font(.subheadline)
                             .foregroundStyle(ScatterTheme.graphite)
 
-                        HStack(spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
                             ForEach(BucketType.allCases, id: \.self) { bucket in
                                 let active = (ui.bucketOverride ?? cls.bucket) == bucket
                                 Button {
                                     ui.bucketOverride = bucket
                                 } label: {
                                     Text(bucket.displayName)
+                                        .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 8)
-                                        .background(
-                                            active
-                                                ? (bucket == .dailyRitual ? ScatterTheme.ritualTint : ScatterTheme.rewardTint)
-                                                : ScatterTheme.sheet
-                                        )
-                                        .foregroundStyle(
-                                            active
-                                                ? (bucket == .dailyRitual ? ScatterTheme.ritualTeal : ScatterTheme.rewardBrass)
-                                                : ScatterTheme.graphite
-                                        )
+                                        .padding(.horizontal, 6)
+                                        .background(active ? ScatterTheme.tint(for: bucket) : ScatterTheme.sheet)
+                                        .foregroundStyle(active ? ScatterTheme.accent(for: bucket) : ScatterTheme.graphite)
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 8)
-                                                .stroke(
-                                                    active
-                                                        ? (bucket == .dailyRitual ? ScatterTheme.ritualTeal : ScatterTheme.rewardBrass)
-                                                        : ScatterTheme.hairline,
-                                                    lineWidth: 1
-                                                )
+                                                .stroke(active ? ScatterTheme.accent(for: bucket) : ScatterTheme.hairline, lineWidth: 1)
                                         )
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        .clipShape(.rect(cornerRadius: 8))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -178,7 +154,7 @@ private struct IngestBodyView: View {
                     .padding(14)
                     .background(ScatterTheme.sheet)
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(ScatterTheme.hairline, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(.rect(cornerRadius: 10))
                 }
 
                 HStack {
@@ -216,6 +192,7 @@ private struct IngestBodyView: View {
                 ui.isExtracting = true
                 let res = await MacMediaIngestion.extractFromNSImage(
                     image: img,
+                    visionKeys: store.effectiveVisionKeys,
                     geminiApiKey: store.geminiApiKey,
                     geminiModel: store.geminiModel
                 )
@@ -255,6 +232,7 @@ private struct IngestBodyView: View {
         if videoExts.contains(ext) {
             let res = await MacMediaIngestion.extractFromVideo(
                 url: url,
+                visionKeys: store.effectiveVisionKeys,
                 geminiApiKey: store.geminiApiKey,
                 geminiModel: store.geminiModel
             )
@@ -270,6 +248,7 @@ private struct IngestBodyView: View {
         } else {
             let res = await MacMediaIngestion.extractFromImage(
                 url: url,
+                visionKeys: store.effectiveVisionKeys,
                 geminiApiKey: store.geminiApiKey,
                 geminiModel: store.geminiModel
             )

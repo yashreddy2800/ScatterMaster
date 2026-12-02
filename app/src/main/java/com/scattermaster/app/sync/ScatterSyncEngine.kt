@@ -15,8 +15,34 @@ data class SyncTombstone(
 )
 
 @Serializable
+data class SyncedUserSettings(
+    val updatedAtEpochMs: Long = 0L,
+    val themePreference: String = "SYSTEM",
+    val designPreset: String = "MATERIAL_YOU",
+    val defaultNotebookPage: String = "",
+    val wakePhrase: String = "hey notepad, hey notebook",
+    val stopPhrase: String = "stop notepad, stop notebook",
+    val rewordingEnabled: Boolean = true,
+    val rewordingCustomPrompt: String = "",
+    val autoSaveHandsFreeEnabled: Boolean = true,
+    val aiDetectedProvider: String = "UNKNOWN",
+    val aiSelectedModel: String = "",
+    val aiAvailableModels: List<String> = emptyList(),
+    val aiVerified: Boolean = false,
+    val aiApiKeys: List<String> = emptyList(),
+    val transcriptionApiKeys: List<String> = emptyList(),
+    val visionApiKeys: List<String> = emptyList(),
+    val decisionPromptTemplate: String = "",
+    val dailyRitualDefinition: String = "",
+    val milestoneRewardDefinition: String = "",
+    val highValueIdeasDefinition: String = "",
+    val gratitudeDefinition: String = "",
+    val othersDefinition: String = "",
+)
+
+@Serializable
 data class SyncEnvelope(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val syncedAtEpochMs: Long,
     val originDevice: String,
     val entries: List<CaptureEntry> = emptyList(),
@@ -25,6 +51,7 @@ data class SyncEnvelope(
     val checkIns: List<RitualCheckIn> = emptyList(),
     val rewards: List<MilestoneReward> = emptyList(),
     val tombstones: List<SyncTombstone> = emptyList(),
+    val syncedSettings: SyncedUserSettings? = null,
 )
 
 object ScatterSyncEngine {
@@ -82,8 +109,10 @@ object ScatterSyncEngine {
                 if (deletedAt > latest.updatedAtEpochMs) null else latest
             }
 
+        val mergedSettings = mergeSettings(local.syncedSettings, remote.syncedSettings)
+
         return SyncEnvelope(
-            schemaVersion = 1,
+            schemaVersion = 2,
             syncedAtEpochMs = System.currentTimeMillis(),
             originDevice = deviceName,
             entries = mergedEntries,
@@ -92,6 +121,38 @@ object ScatterSyncEngine {
             checkIns = mergedCheckIns,
             rewards = mergedRewards,
             tombstones = mergedTombstones.values.toList(),
+            syncedSettings = mergedSettings,
+        )
+    }
+
+    private fun mergeSettings(
+        local: SyncedUserSettings?,
+        remote: SyncedUserSettings?,
+    ): SyncedUserSettings? {
+        if (local == null) return remote
+        if (remote == null) return local
+        val (winner, loser) = if (remote.updatedAtEpochMs > local.updatedAtEpochMs) {
+            remote to local
+        } else {
+            local to remote
+        }
+        val preservedAiKeys = (winner.aiApiKeys + loser.aiApiKeys)
+            .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val preservedVisionKeys = (winner.visionApiKeys + loser.visionApiKeys)
+            .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val preservedSttKeys = local.transcriptionApiKeys.ifEmpty { loser.transcriptionApiKeys }
+        val preservedAiVerified = winner.aiVerified || (preservedAiKeys.isNotEmpty() && loser.aiVerified)
+        val preservedModel = winner.aiSelectedModel.ifBlank { loser.aiSelectedModel }
+        val preservedProvider = if (winner.aiDetectedProvider == "UNKNOWN") loser.aiDetectedProvider else winner.aiDetectedProvider
+        val preservedModelsList = winner.aiAvailableModels.ifEmpty { loser.aiAvailableModels }
+        return winner.copy(
+            aiApiKeys = preservedAiKeys,
+            visionApiKeys = preservedVisionKeys,
+            transcriptionApiKeys = preservedSttKeys,
+            aiVerified = preservedAiVerified,
+            aiSelectedModel = preservedModel,
+            aiDetectedProvider = preservedProvider,
+            aiAvailableModels = preservedModelsList,
         )
     }
 }

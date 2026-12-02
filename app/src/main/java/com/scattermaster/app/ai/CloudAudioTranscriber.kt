@@ -258,6 +258,27 @@ class CloudAudioTranscriber {
         )
     }
 
+    suspend fun transcribeWithFailover(
+        wavFile: File,
+        keys: List<String>,
+        verifiedProvider: DetectedApiProvider = DetectedApiProvider.UNKNOWN,
+        verifiedModel: String = "",
+    ): Result<CloudTranscriptionResult> = withContext(Dispatchers.IO) {
+        val failover = ApiKeyFailoverExecutor.execute(
+            keys = keys,
+            verifiedPrimaryProvider = verifiedProvider,
+            detectProvider = DetectedApiProvider::detectForTranscription,
+        ) { key, provider, index ->
+            transcribeWithSingleKey(
+                wavFile = wavFile,
+                apiKey = key,
+                verifiedProvider = provider,
+                verifiedModel = if (index == 0) verifiedModel else "",
+            ).getOrThrow()
+        }
+        failover.map { it.value }
+    }
+
     suspend fun transcribeWithSingleKey(
         wavFile: File,
         apiKey: String,
@@ -321,7 +342,7 @@ class CloudAudioTranscriber {
     ): Result<CloudTranscriptionResult> = withContext(Dispatchers.IO) {
         val startNs = System.nanoTime()
         if (!wavFile.exists() || wavFile.length() <= 44L) {
-            return@withContext Result.failure(IllegalArgumentException("Recorded WAV file is empty"))
+            return@withContext Result.failure(IllegalArgumentException("Recorded audio file is empty"))
         }
 
         val cleanGeminiKey = geminiApiKey.trim()
@@ -517,11 +538,12 @@ class CloudAudioTranscriber {
         model: String,
     ): Pair<String, String> {
         val base64 = Base64.encodeToString(wavFile.readBytes(), Base64.NO_WRAP)
+        val audioMime = resolveAudioMimeType(wavFile)
         val instruction = "Transcribe the speech in the audio exactly as spoken, with correct punctuation and capitalization. Output only the transcription text. Do not add any preamble, commentary, or formatting. If there is no intelligible speech, output nothing at all."
         val text = runCatching {
-            callGeminiGenerateAudio(base64, instruction, apiKey, model, useNoneThinking = true)
+            callGeminiGenerateAudio(base64, audioMime, instruction, apiKey, model, useNoneThinking = true)
         }.recoverCatching {
-            callGeminiGenerateAudio(base64, instruction, apiKey, model, useNoneThinking = false)
+            callGeminiGenerateAudio(base64, audioMime, instruction, apiKey, model, useNoneThinking = false)
         }.getOrThrow()
 
         if (text.isBlank()) error("Empty Gemini transcript")
@@ -530,6 +552,7 @@ class CloudAudioTranscriber {
 
     private fun callGeminiGenerateAudio(
         base64Wav: String,
+        audioMime: String = "audio/wav",
         instruction: String,
         apiKey: String,
         model: String,
@@ -541,7 +564,7 @@ class CloudAudioTranscriber {
                     GeminiContent(
                         parts = listOf(
                             GeminiPart(text = instruction),
-                            GeminiPart(inlineData = GeminiInlineData(mimeType = "audio/wav", data = base64Wav)),
+                            GeminiPart(inlineData = GeminiInlineData(mimeType = audioMime, data = base64Wav)),
                         ),
                     ),
                 ),
@@ -584,10 +607,11 @@ class CloudAudioTranscriber {
         apiKey: String,
         model: String,
     ): String {
+        val audioMime = resolveAudioMimeType(wavFile)
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
-            .addFormDataPart("file", wavFile.name, wavFile.asRequestBody("audio/wav".toMediaType()))
+            .addFormDataPart("file", wavFile.name, wavFile.asRequestBody(audioMime.toMediaType()))
             .build()
 
         val request = Request.Builder()
@@ -601,6 +625,14 @@ class CloudAudioTranscriber {
             val decoded = json.decodeFromString<OpenAiSttResp>(response.body.string())
             return decoded.text.trim()
         }
+    }
+
+    private fun resolveAudioMimeType(file: File): String = when (file.extension.lowercase()) {
+        "m4a", "mp4", "aac" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "ogg", "opus" -> "audio/ogg"
+        "webm" -> "audio/webm"
+        else -> "audio/wav"
     }
 
     companion object {

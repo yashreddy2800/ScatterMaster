@@ -103,7 +103,7 @@ fun RewardsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Milestone rewards",
+                            text = "Milestone rewards (${rewards.size})",
                             style = MaterialTheme.typography.headlineSmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                         )

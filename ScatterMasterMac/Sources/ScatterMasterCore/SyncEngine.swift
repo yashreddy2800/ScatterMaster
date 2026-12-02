@@ -88,8 +88,10 @@ public enum ScatterSyncEngine {
             return deletedAt <= rw.updatedAtEpochMs
         }
 
+        let mergedSettings: SyncedUserSettings? = mergeSettings(local: local.syncedSettings, remote: remote.syncedSettings)
+
         return SyncEnvelope(
-            schemaVersion: 1,
+            schemaVersion: 2,
             syncedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
             originDevice: deviceName,
             entries: mergedEntries,
@@ -97,8 +99,40 @@ public enum ScatterSyncEngine {
             rituals: mergedRituals,
             checkIns: Array(checkInMap.values),
             rewards: mergedRewards,
-            tombstones: Array(tombstoneMap.values)
+            tombstones: Array(tombstoneMap.values),
+            syncedSettings: mergedSettings
         )
+    }
+
+    private static func mergeSettings(
+        local: SyncedUserSettings?,
+        remote: SyncedUserSettings?
+    ) -> SyncedUserSettings? {
+        guard let local else { return remote }
+        guard let remote else { return local }
+        let winner = remote.updatedAtEpochMs > local.updatedAtEpochMs ? remote : local
+        let loser = remote.updatedAtEpochMs > local.updatedAtEpochMs ? local : remote
+        var merged = winner
+        let unionAiKeys = (winner.aiApiKeys + loser.aiApiKeys)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { acc, k in if !acc.contains(k) { acc.append(k) } }
+        merged.aiApiKeys = unionAiKeys
+        merged.aiVerified = merged.aiVerified || (!unionAiKeys.isEmpty && loser.aiVerified)
+        if merged.aiSelectedModel.isEmpty { merged.aiSelectedModel = loser.aiSelectedModel }
+        if merged.aiDetectedProvider == "UNKNOWN" { merged.aiDetectedProvider = loser.aiDetectedProvider }
+        if merged.aiAvailableModels.isEmpty { merged.aiAvailableModels = loser.aiAvailableModels }
+
+        merged.visionApiKeys = (winner.visionApiKeys + loser.visionApiKeys)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { acc, k in if !acc.contains(k) { acc.append(k) } }
+
+        // Preserve Android's Engine 1 STT key pool without merging onto macOS Spokenly workflow
+        if merged.transcriptionApiKeys.isEmpty && !loser.transcriptionApiKeys.isEmpty {
+            merged.transcriptionApiKeys = loser.transcriptionApiKeys
+        }
+        return merged
     }
 }
 
@@ -153,10 +187,12 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
 
     public func signInWithLoopback(
         clientId: String,
+        clientSecret: String = "",
         openUrl: @escaping @Sendable (URL) -> Void
     ) async throws -> GoogleAuthTokens {
         let cleanId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { throw GoogleOAuthError.missingClientId }
+        let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let verifier = generateCodeVerifier()
         let challenge = generateCodeChallenge(for: verifier)
@@ -183,13 +219,17 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
         var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.httpBody = formUrlEncoded([
+        var bodyParams: [String: String] = [
             "code": code,
             "client_id": cleanId,
             "redirect_uri": redirectUri,
             "grant_type": "authorization_code",
             "code_verifier": verifier,
-        ]).data(using: .utf8)
+        ]
+        if !cleanSecret.isEmpty {
+            bodyParams["client_secret"] = cleanSecret
+        }
+        req.httpBody = formUrlEncoded(bodyParams).data(using: .utf8)
 
         let (data, response) = try await URLSession.shared.data(for: req)
         try ensureOk(response, data: data)
@@ -209,9 +249,10 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
     public func syncEnvelope(
         local: SyncEnvelope,
         clientId: String,
+        clientSecret: String = "",
         tokens: GoogleAuthTokens
     ) async throws -> (merged: SyncEnvelope, updatedTokens: GoogleAuthTokens) {
-        let validTokens = try await ensureValidToken(clientId: clientId, tokens: tokens)
+        let validTokens = try await ensureValidToken(clientId: clientId, clientSecret: clientSecret, tokens: tokens)
         let fileId = try await findSyncFileId(accessToken: validTokens.accessToken)
         let remote: SyncEnvelope? = if let fileId {
             try? await downloadEnvelope(accessToken: validTokens.accessToken, fileId: fileId)
@@ -223,7 +264,7 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
             ScatterSyncEngine.merge(local: local, remote: remote, deviceName: "macOS")
         } else {
             SyncEnvelope(
-                schemaVersion: 1,
+                schemaVersion: 2,
                 syncedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
                 originDevice: "macOS",
                 entries: local.entries,
@@ -231,7 +272,8 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
                 rituals: local.rituals,
                 checkIns: local.checkIns,
                 rewards: local.rewards,
-                tombstones: local.tombstones
+                tombstones: local.tombstones,
+                syncedSettings: local.syncedSettings
             )
         }
 
@@ -239,22 +281,32 @@ public final class GoogleOAuthDriveClient: @unchecked Sendable {
         return (merged, validTokens)
     }
 
-    private func ensureValidToken(clientId: String, tokens: GoogleAuthTokens) async throws -> GoogleAuthTokens {
+    private func ensureValidToken(
+        clientId: String,
+        clientSecret: String,
+        tokens: GoogleAuthTokens
+    ) async throws -> GoogleAuthTokens {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         if !tokens.accessToken.isEmpty && now < tokens.expiresAtEpochMs {
             return tokens
         }
-        guard !tokens.refreshToken.isEmpty, !clientId.trimmingCharacters(in: .whitespaces).isEmpty else {
+        let cleanId = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tokens.refreshToken.isEmpty, !cleanId.isEmpty else {
             throw GoogleOAuthError.missingTokens
         }
+        let cleanSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.httpBody = formUrlEncoded([
-            "client_id": clientId.trimmingCharacters(in: .whitespaces),
+        var bodyParams: [String: String] = [
+            "client_id": cleanId,
             "refresh_token": tokens.refreshToken,
             "grant_type": "refresh_token",
-        ]).data(using: .utf8)
+        ]
+        if !cleanSecret.isEmpty {
+            bodyParams["client_secret"] = cleanSecret
+        }
+        req.httpBody = formUrlEncoded(bodyParams).data(using: .utf8)
 
         let (data, response) = try await URLSession.shared.data(for: req)
         try ensureOk(response, data: data)

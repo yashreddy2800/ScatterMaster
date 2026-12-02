@@ -4,8 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
 import com.scattermaster.app.data.prefs.AppSettingsStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -91,6 +95,35 @@ class GoogleOAuthDriveSync(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+
+    suspend fun completeNativeAuth(accessToken: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = accessToken.trim()
+            require(cleanToken.isNotEmpty()) { "Google authorization returned an empty access token." }
+
+            val userReq = Request.Builder()
+                .url("https://www.googleapis.com/oauth2/v3/userinfo")
+                .header("Authorization", "Bearer $cleanToken")
+                .build()
+            val userInfo = client.newCall(userReq).execute().use { resp ->
+                if (!resp.isSuccessful) UserInfoResponse()
+                else json.decodeFromString<UserInfoResponse>(resp.body.string())
+            }
+
+            val expiryMs = System.currentTimeMillis() + 50L * 60L * 1000L
+            settingsStore.update { s ->
+                s.copy(
+                    googleAccountEmail = userInfo.email.ifBlank { s.googleAccountEmail },
+                    googleAccountName = userInfo.name.ifBlank { s.googleAccountName },
+                    googleAccessToken = cleanToken,
+                    googleRefreshToken = PLAY_SERVICES_NATIVE,
+                    googleAccessTokenExpiryMs = expiryMs,
+                    lastSyncStatus = "Connected as ${userInfo.email.ifBlank { "Google Account" }}",
+                )
+            }
+            userInfo.email.ifBlank { "Connected" }
+        }
     }
 
     suspend fun handleAuthRedirect(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
@@ -195,13 +228,32 @@ class GoogleOAuthDriveSync(
         }
     }
 
-    private fun ensureValidAccessToken(): String {
+    private suspend fun ensureValidAccessToken(): String {
         val settings = settingsStore.settings.value
         val now = System.currentTimeMillis()
         if (settings.googleAccessToken.isNotBlank() && now < settings.googleAccessTokenExpiryMs) {
             return settings.googleAccessToken
         }
         val refreshToken = settings.googleRefreshToken
+        if (refreshToken == PLAY_SERVICES_NATIVE) {
+            val authRes = Identity.getAuthorizationClient(context)
+                .authorize(nativeAuthorizationRequest())
+                .await()
+            if (authRes.hasResolution()) {
+                error("Google Drive permission expired — tap Continue with Google once to re-authorize.")
+            }
+            val freshToken = authRes.accessToken?.trim().orEmpty()
+            require(freshToken.isNotEmpty()) { "Google returned empty access token" }
+            val expiryMs = now + 50L * 60L * 1000L
+            settingsStore.update {
+                it.copy(
+                    googleAccessToken = freshToken,
+                    googleAccessTokenExpiryMs = expiryMs,
+                )
+            }
+            return freshToken
+        }
+
         val clientId = settings.googleClientId.trim()
         require(refreshToken.isNotBlank() && clientId.isNotBlank()) {
             "Connect your Google account first"
@@ -298,9 +350,21 @@ class GoogleOAuthDriveSync(
     }
 
     companion object {
+        const val PLAY_SERVICES_NATIVE = "PLAY_SERVICES_NATIVE"
         const val REDIRECT_URI = "com.scattermaster.app://oauth2redirect"
         private const val OAUTH_SCOPES =
             "https://www.googleapis.com/auth/drive.appdata openid email profile"
         private const val SYNC_FILE_NAME = "scattermaster_sync_v1.json"
+
+        fun nativeAuthorizationRequest(): AuthorizationRequest =
+            AuthorizationRequest.Builder()
+                .setRequestedScopes(
+                    listOf(
+                        Scope("https://www.googleapis.com/auth/drive.appdata"),
+                        Scope("https://www.googleapis.com/auth/userinfo.email"),
+                        Scope("https://www.googleapis.com/auth/userinfo.profile"),
+                    ),
+                )
+                .build()
     }
 }

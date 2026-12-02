@@ -1,35 +1,41 @@
 package com.scattermaster.app.capture
 
+/**
+ * Matches user-editable comma-separated wake & stop phrases without hardcoded lock-in.
+ */
 object WakePhraseMatcher {
     data class MatchResult(
         val matched: Boolean,
         val trailingThought: String,
     )
 
+    fun parsePhrases(raw: String, fallback: List<String>): List<String> {
+        val parsed = raw.split(',', ';', '\n')
+            .map { normalize(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return parsed.ifEmpty { fallback }
+    }
+
     fun match(transcript: String, configuredWakePhrase: String): MatchResult {
         val cleanTranscript = transcript.trim()
         if (cleanTranscript.isEmpty()) return MatchResult(false, "")
 
-        val normalizedWake = normalize(configuredWakePhrase).ifBlank { "hey notepad" }
-        val variants = buildList {
-            add(normalizedWake)
-            add("hey notepad")
-            add("hey notebook")
-            if (normalizedWake == "hey notepad" || normalizedWake == "hey notebook") {
-                add("hey note pad")
-                add("a notepad")
-                add("a note pad")
-                add("hey notepads")
-                add("hey note book")
-                add("a notebook")
-                add("hey notebooks")
-                add("ok notepad")
-                add("ok notebook")
+        val baseList = parsePhrases(configuredWakePhrase, listOf("hey notepad", "hey notebook"))
+        val expanded = buildList {
+            for (phrase in baseList) {
+                add(phrase)
+                // Minor ASR tokenization/greeting resilience for default phrases when included
+                if (phrase == "hey notepad") {
+                    addAll(listOf("hey note pad", "hi notepad", "hi note pad", "ok notepad", "a notepad", "a note pad"))
+                } else if (phrase == "hey notebook") {
+                    addAll(listOf("hey note book", "hi notebook", "hi note book", "ok notebook", "a notebook", "a note book"))
+                }
             }
         }.distinct()
 
         val lowerWords = cleanTranscript.lowercase()
-        for (variant in variants) {
+        for (variant in expanded) {
             val words = variant.split(" ").filter { it.isNotBlank() }
             if (words.isEmpty()) continue
             val wordPattern = words.joinToString(separator = """[\s,.;:!?-]+""") { Regex.escape(it) }
@@ -43,36 +49,37 @@ object WakePhraseMatcher {
         return MatchResult(matched = false, trailingThought = "")
     }
 
-    private val stopPhraseRegex = Regex(
-        """(?i)(?:^|[\s,.;:!?-]+)(stop[\s,.;:!?-]+note\s*pads?|top[\s,.;:!?-]+notepad|stop[\s,.;:!?-]+note)\b[\s,.;:!?]*$""",
-    )
-
-    private val anyStopPhraseRegex = Regex(
-        """(?i)\b(stop[\s,.;:!?-]+note\s*pads?|top[\s,.;:!?-]+notepad)\b""",
-    )
-
-    fun containsStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad"): Boolean {
-        val normalizedStop = normalize(configuredStopPhrase).ifBlank { "stop notepad" }
-        if (normalizedStop == "stop notepad") {
-            return anyStopPhraseRegex.containsMatchIn(transcript) || stopPhraseRegex.containsMatchIn(transcript.trim())
-        }
-        val words = normalizedStop.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
-        return Regex("""\b$words\b""", RegexOption.IGNORE_CASE).containsMatchIn(transcript)
+    private fun stopVariants(configuredStopPhrase: String): List<String> {
+        val baseList = parsePhrases(configuredStopPhrase, listOf("stop notepad", "stop notebook"))
+        return buildList {
+            for (phrase in baseList) {
+                add(phrase)
+                if (phrase == "stop notepad") {
+                    addAll(listOf("stop note pad", "stop notepads"))
+                } else if (phrase == "stop notebook") {
+                    addAll(listOf("stop note book", "stop notebooks"))
+                }
+            }
+        }.distinct()
     }
 
-    fun stripTrailingStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad"): String {
-        val trimmed = transcript.trim()
-        val normalizedStop = normalize(configuredStopPhrase).ifBlank { "stop notepad" }
-        val customRegex = if (normalizedStop != "stop notepad") {
-            val words = normalizedStop.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
-            Regex("""(?i)(?:^|[\s,.;:!?-]+)\b$words\b[\s,.;:!?]*$""")
-        } else {
-            stopPhraseRegex
+    fun containsStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad, stop notebook"): Boolean {
+        val variants = stopVariants(configuredStopPhrase)
+        return variants.any { phrase ->
+            val words = phrase.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
+            words.isNotBlank() && Regex("""\b$words\b""", RegexOption.IGNORE_CASE).containsMatchIn(transcript)
         }
-        return trimmed
-            .replace(customRegex, "")
-            .replace(Regex("""[\s,.;:!?]+$"""), "")
-            .trim()
+    }
+
+    fun stripTrailingStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad, stop notebook"): String {
+        var result = transcript.trim()
+        for (phrase in stopVariants(configuredStopPhrase)) {
+            val words = phrase.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
+            if (words.isBlank()) continue
+            val regex = Regex("""(?i)(?:^|[\s,.;:!?-]+)\b$words\b[\s,.;:!?]*$""")
+            result = result.replace(regex, "")
+        }
+        return result.replace(Regex("""[\s,.;:!?]+$"""), "").trim()
     }
 
     private fun normalize(value: String): String =

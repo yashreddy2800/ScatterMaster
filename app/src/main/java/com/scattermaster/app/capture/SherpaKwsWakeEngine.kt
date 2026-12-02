@@ -1,9 +1,7 @@
 package com.scattermaster.app.capture
 
 import android.annotation.SuppressLint
-import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
@@ -13,18 +11,23 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.scattermaster.app.stt.SherpaKwsCatalog
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 
 /**
  * Low-overhead offline Sherpa-ONNX KeywordSpotter listener for `"Hey Notepad"` / `"Hey Notebook"`.
  * Operates continuously on screen-off/locked states during Timed Sessions, Earbuds Auto-Arm,
- * or 24/7 mode, then cleanly releases AudioRecord before dictation begins.
+ * or 24/7 mode, routing audio to the preferred microphone and releasing AudioRecord before dictation.
  */
 class SherpaKwsWakeEngine(
     private val modelDir: File,
     private val phrases: List<String> = SherpaKwsCatalog.DEFAULT_PHRASES,
+    private val audioRouting: AudioRoutingHelper,
+    private val preferEarbudsMic: Boolean = true,
+    private val useBluetoothScoForWake: Boolean = false,
     private val onBeforeNativeInit: () -> Unit = {},
     private val onDecodeHealthy: () -> Unit = {},
     private val onCleanShutdown: () -> Unit = {},
+    private val onPcmLevel: (Float) -> Unit = {},
     private val onWakeDetected: (matchedKeyword: String) -> Unit,
     private val onEngineError: (String) -> Unit,
 ) {
@@ -63,43 +66,42 @@ class SherpaKwsWakeEngine(
                         numThreads = 1,
                         modelType = "",
                     ),
-                    maxActivePaths = 4,
+                    maxActivePaths = 8,
                     keywordsFile = keywordsFile.absolutePath,
-                    keywordsScore = 1.6f,
-                    keywordsThreshold = 0.25f,
+                    keywordsScore = 2.8f,
+                    keywordsThreshold = 0.015f,
                     numTrailingBlanks = 1,
                 )
                 kws = KeywordSpotter(assetManager = null, config = config)
                 val stream = kws.createStream()
 
-                val minBuf = AudioRecord.getMinBufferSize(
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(3200)
-
-                val rec = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2,
+                val (rec, route) = audioRouting.openRoutedWakeRecorder(
+                    preferEarbudsMic = preferEarbudsMic,
+                    useBluetoothScoForWake = useBluetoothScoForWake,
+                    sampleRate = SAMPLE_RATE,
+                    chunkSamples = CHUNK_SAMPLES,
                 )
                 audioRecord = rec
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    error("AudioRecord failed to initialize for KWS")
-                }
 
                 rec.startRecording()
                 val shortBuf = ShortArray(CHUNK_SAMPLES)
                 val floatBuf = FloatArray(CHUNK_SAMPLES)
+                var peakPcmObserved = 0
+                var loggedMicSignal = false
 
                 while (running.get()) {
                     val read = rec.read(shortBuf, 0, shortBuf.size)
                     if (read <= 0) continue
+                    var sumSq = 0.0
                     for (i in 0 until read) {
+                        val s = shortBuf[i].toInt()
+                        sumSq += s * s
+                        val absSample = if (s < 0) -s else s
+                        if (absSample > peakPcmObserved) peakPcmObserved = absSample
                         floatBuf[i] = shortBuf[i] / 32768f
                     }
+                    val rms = sqrt(sumSq / read).toFloat()
+                    onPcmLevel((rms / 3500f).coerceIn(0f, 1f))
                     val slice = if (read == floatBuf.size) floatBuf else floatBuf.copyOf(read)
                     stream.acceptWaveform(slice, SAMPLE_RATE)
                     while (kws.isReady(stream)) {
@@ -107,9 +109,13 @@ class SherpaKwsWakeEngine(
                         decodedChunks++
                         if (!reportedHealthy && decodedChunks >= HEALTHY_DECODE_THRESHOLD) {
                             reportedHealthy = true
-                            Log.i("SherpaKwsEngine", "KWS decode healthy ($decodedChunks chunks)")
+                            Log.i("SherpaKwsEngine", "KWS decode healthy ($decodedChunks chunks) on ${route.deviceName}")
                             onDecodeHealthy()
                         }
+                    }
+                    if (!loggedMicSignal && decodedChunks >= 10) {
+                        loggedMicSignal = true
+                        Log.i("SherpaKwsEngine", "Mic stream active: peakPcm=$peakPcmObserved on ${route.deviceName}")
                     }
                     val keyword = kws.getResult(stream).keyword.trim()
                     if (keyword.isNotEmpty()) {
@@ -170,15 +176,15 @@ class SherpaKwsWakeEngine(
             val normalized = phrases
                 .map { it.trim().lowercase() }
                 .filter { it.isNotEmpty() }
-                .plus(listOf("hey notepad", "hey notebook"))
+                .plus(listOf("hey notepad", "hey notebook", "hi notepad", "hi notebook"))
                 .distinct()
 
             val phoneFile = File(modelDir, SherpaKwsCatalog.EN_PHONE)
             val lines = if (phoneFile.exists()) {
                 val lexicon = loadPhoneLexicon(phoneFile)
-                normalized.mapNotNull { phrase ->
-                    encodePhonePhrase(phrase, lexicon, tokenSet)
-                }
+                normalized.flatMap { phrase ->
+                    encodePhonePhraseVariants(phrase, lexicon, tokenSet)
+                }.distinct()
             } else {
                 normalized.mapNotNull { phrase ->
                     val encoded = encodeBpePhrase(phrase, tokenSet, maxLen)
@@ -210,6 +216,61 @@ class SherpaKwsWakeEngine(
                 }
             }
             return map
+        }
+
+        private fun encodePhonePhraseVariants(
+            phrase: String,
+            lexicon: Map<String, List<String>>,
+            tokenSet: Set<String>,
+        ): List<String> {
+            val base = encodePhonePhrase(phrase, lexicon, tokenSet) ?: return emptyList()
+            val out = mutableListOf(base)
+            val tag = phrase.uppercase().replace(Regex("[^A-Z0-9]+"), "_").trim('_')
+            // Add secondary stress / T-elision / UW-vowel pronunciation variants for reliable live recall
+            when (phrase) {
+                "hey notebook" -> {
+                    listOf(
+                        "HH EY1 N OW1 T B UH2 K @$tag",
+                        "HH EY1 N OW1 T B UH1 K @$tag",
+                        "HH EY1 N OW1 B UH1 K @$tag",
+                        "HH EY1 N OW1 T B UW1 K @$tag",
+                        "HH EY1 N OW1 T B UW2 K @$tag",
+                        "HH EY1 N OW1 B UW1 K @$tag",
+                        "EY1 N OW1 T B UH2 K @$tag",
+                        "EY1 N OW1 T B UH1 K @$tag",
+                    ).forEach { cand ->
+                        val phonesPart = cand.substringBefore(" @").split(' ')
+                        if (phonesPart.all { it in tokenSet }) out += cand
+                    }
+                }
+                "hey notepad", "hi notepad" -> {
+                    listOf(
+                        "HH EY1 N OW1 T P AE2 D @$tag",
+                        "HH EY1 N OW1 T P AE1 D @$tag",
+                        "HH EY1 N OW1 P AE1 D @$tag",
+                        "HH EY1 N OW1 T P EH1 D @$tag",
+                        "HH AY1 N OW1 T P AE2 D @$tag",
+                        "HH AY1 N OW1 T P AE1 D @$tag",
+                        "HH AY1 N OW1 P AE1 D @$tag",
+                        "EY1 N OW1 T P AE2 D @$tag",
+                        "EY1 N OW1 T P AE1 D @$tag",
+                    ).forEach { cand ->
+                        val phonesPart = cand.substringBefore(" @").split(' ')
+                        if (phonesPart.all { it in tokenSet }) out += cand
+                    }
+                }
+                "hi notebook" -> {
+                    listOf(
+                        "HH AY1 N OW1 T B UH2 K @$tag",
+                        "HH AY1 N OW1 T B UH1 K @$tag",
+                        "HH AY1 N OW1 B UH1 K @$tag",
+                    ).forEach { cand ->
+                        val phonesPart = cand.substringBefore(" @").split(' ')
+                        if (phonesPart.all { it in tokenSet }) out += cand
+                    }
+                }
+            }
+            return out.distinct()
         }
 
         private fun encodePhonePhrase(

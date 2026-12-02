@@ -2,9 +2,6 @@ package com.scattermaster.app.capture
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -57,7 +54,6 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
     private var windowManager: WindowManager? = null
     private var bubbleContainer: FrameLayout? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
-    private var haloAnimator: ValueAnimator? = null
 
     private var dismissTargetView: FrameLayout? = null
     private var dismissTargetParams: WindowManager.LayoutParams? = null
@@ -70,6 +66,7 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
     private var currentStyle: FloatingBubbleStyle = FloatingBubbleStyle.ORB_HALO
     private var shakeWakeEnabled: Boolean = true
     private var bubbleEnabled: Boolean = true
+    private var lastWakeVisualMode: VoiceWakeMode = VoiceWakeMode.STOPPED
 
     @Volatile
     private var snoozedUntilMs: Long = 0L
@@ -117,6 +114,17 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
                     } else {
                         updateShakeRegistration()
                     }
+                }
+            }
+        }
+
+        serviceScope.launch {
+            VoiceWakeStateBus.state.collectLatest { wakeState ->
+                val modeChanged = lastWakeVisualMode != wakeState.mode
+                lastWakeVisualMode = wakeState.mode
+                if (modeChanged && bubbleEnabled && !isSnoozed() && bubbleContainer != null) {
+                    removeBubble()
+                    ensureBubbleAttached()
                 }
             }
         }
@@ -338,19 +346,47 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
             clipToPadding = false
         }
 
+        val wakeMode = lastWakeVisualMode
+        val (coreBg, coreStroke, haloFill, haloStroke) = when (wakeMode) {
+            VoiceWakeMode.LISTENING_FOR_WAKE -> Tuple4(
+                Color.parseColor("#0F766E"),
+                Color.parseColor("#34D399"),
+                Color.argb(72, 16, 185, 129),
+                Color.argb(200, 52, 211, 153),
+            )
+            VoiceWakeMode.CAPTURING_THOUGHT -> Tuple4(
+                Color.parseColor("#B91C1C"),
+                Color.parseColor("#FCA5A5"),
+                Color.argb(84, 239, 68, 68),
+                Color.argb(215, 248, 113, 113),
+            )
+            VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN -> Tuple4(
+                Color.parseColor("#92400E"),
+                Color.parseColor("#FBBF24"),
+                Color.argb(48, 245, 158, 11),
+                Color.argb(145, 251, 191, 36),
+            )
+            else -> Tuple4(
+                Color.parseColor("#1E3A8A"),
+                Color.parseColor("#BFDBFE"),
+                Color.argb(56, 59, 130, 246),
+                Color.argb(145, 147, 197, 253),
+            )
+        }
+
         when (style) {
             FloatingBubbleStyle.ORB_HALO -> {
                 val haloView = View(this).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
-                        setColor(Color.argb(64, 59, 130, 246))
-                        setStroke((1.5f * density).toInt(), Color.argb(145, 147, 197, 253))
+                        setColor(haloFill)
+                        setStroke((1.8f * density).toInt(), haloStroke)
                     }
                 }
                 val innerInset = (6 * density).toInt().coerceAtMost(heightPx / 5)
                 val core = createCoreIconView(
-                    bgColor = Color.parseColor("#1E3A8A"),
-                    strokeColor = Color.parseColor("#BFDBFE"),
+                    bgColor = coreBg,
+                    strokeColor = coreStroke,
                     iconTint = Color.parseColor("#F8FAFC"),
                     cornerRadiusPx = heightPx / 2f,
                     paddingPx = (10 * density).toInt(),
@@ -362,25 +398,18 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
                         gravity = Gravity.CENTER
                     },
                 )
-                haloAnimator?.cancel()
-                haloAnimator = ObjectAnimator.ofPropertyValuesHolder(
-                    haloView,
-                    PropertyValuesHolder.ofFloat(View.SCALE_X, 0.90f, 1.0f),
-                    PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.90f, 1.0f),
-                    PropertyValuesHolder.ofFloat(View.ALPHA, 0.45f, 0.90f),
-                ).apply {
-                    duration = 1900L
-                    repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
-                    start()
-                }
             }
 
             FloatingBubbleStyle.MINIMAL_RING -> {
                 val ring = createCoreIconView(
-                    bgColor = Color.argb(205, 15, 23, 42),
-                    strokeColor = Color.parseColor("#E2E8F0"),
-                    strokeWidthPx = (2.2f * density).toInt().coerceAtLeast(2),
+                    bgColor = when (wakeMode) {
+                        VoiceWakeMode.LISTENING_FOR_WAKE -> Color.argb(230, 15, 118, 110)
+                        VoiceWakeMode.CAPTURING_THOUGHT -> Color.argb(235, 185, 28, 28)
+                        VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN -> Color.argb(225, 146, 64, 14)
+                        else -> Color.argb(205, 15, 23, 42)
+                    },
+                    strokeColor = coreStroke,
+                    strokeWidthPx = (2.4f * density).toInt().coerceAtLeast(2),
                     iconTint = Color.parseColor("#FFFFFF"),
                     cornerRadiusPx = heightPx / 2f,
                     paddingPx = (heightPx * 0.25f).toInt(),
@@ -395,19 +424,25 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = heightPx / 2f
                         setColor(Color.parseColor("#FBF8F1"))
-                        setStroke((1.5f * density).toInt(), Color.parseColor("#334155"))
+                        setStroke((1.8f * density).toInt(), coreBg)
                     }
                 }
                 val dotSize = (10 * density).toInt().coerceAtLeast(8)
+                val dotColor = when (wakeMode) {
+                    VoiceWakeMode.LISTENING_FOR_WAKE -> Color.parseColor("#10B981")
+                    VoiceWakeMode.CAPTURING_THOUGHT -> Color.parseColor("#EF4444")
+                    VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN -> Color.parseColor("#F59E0B")
+                    else -> Color.parseColor("#C2410C")
+                }
                 val accentDot = View(this).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
-                        setColor(Color.parseColor("#C2410C"))
+                        setColor(dotColor)
                     }
                 }
                 val icon = ImageView(this).apply {
                     setImageResource(R.drawable.ic_quick_capture_tile)
-                    setColorFilter(Color.parseColor("#1E293B"))
+                    setColorFilter(coreBg)
                 }
                 pill.addView(
                     accentDot,
@@ -429,9 +464,9 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
 
             FloatingBubbleStyle.LIQUID_SQUIRCLE -> {
                 val squircle = createCoreIconView(
-                    bgColor = Color.parseColor("#0F766E"),
-                    strokeColor = Color.parseColor("#99F6E4"),
-                    strokeWidthPx = (1.8f * density).toInt().coerceAtLeast(2),
+                    bgColor = coreBg,
+                    strokeColor = coreStroke,
+                    strokeWidthPx = (2f * density).toInt().coerceAtLeast(2),
                     iconTint = Color.parseColor("#F0FDFA"),
                     cornerRadiusPx = heightPx * 0.34f,
                     paddingPx = (heightPx * 0.24f).toInt(),
@@ -441,11 +476,17 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
 
             FloatingBubbleStyle.STEALTH_DOT -> {
                 val dotSize = (heightPx * 0.72f).toInt()
+                val dotBg = when (wakeMode) {
+                    VoiceWakeMode.LISTENING_FOR_WAKE -> Color.argb(225, 15, 118, 110)
+                    VoiceWakeMode.CAPTURING_THOUGHT -> Color.argb(230, 185, 28, 28)
+                    VoiceWakeMode.PAUSED_WAITING_BT_OR_SCREEN -> Color.argb(215, 146, 64, 14)
+                    else -> Color.argb(145, 24, 24, 27)
+                }
                 val dot = createCoreIconView(
-                    bgColor = Color.argb(145, 24, 24, 27),
-                    strokeColor = Color.argb(110, 228, 228, 231),
-                    strokeWidthPx = (1f * density).toInt().coerceAtLeast(1),
-                    iconTint = Color.argb(205, 250, 250, 250),
+                    bgColor = dotBg,
+                    strokeColor = coreStroke,
+                    strokeWidthPx = (1.5f * density).toInt().coerceAtLeast(1),
+                    iconTint = Color.argb(235, 250, 250, 250),
                     cornerRadiusPx = dotSize / 2f,
                     paddingPx = (dotSize * 0.26f).toInt(),
                 )
@@ -459,6 +500,8 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
         }
         return root
     }
+
+    private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private fun createCoreIconView(
         bgColor: Int,
@@ -569,7 +612,16 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
         }
     }
 
+    fun launchCaptureFromService(intent: Intent): Boolean {
+        return runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun launchFloatingCapture() {
+        HapticFeedbackHelper.vibrateStart(this, app.settingsStore.settings.value)
         val intent = QuickCaptureActivity.createIntent(
             this,
             source = CaptureSource.FLOATING_BUBBLE,
@@ -581,8 +633,6 @@ class ScatterAccessibilityService : AccessibilityService(), SensorEventListener 
     }
 
     private fun removeBubble() {
-        haloAnimator?.cancel()
-        haloAnimator = null
         val wm = windowManager ?: return
         bubbleContainer?.let { runCatching { wm.removeView(it) } }
         bubbleContainer = null

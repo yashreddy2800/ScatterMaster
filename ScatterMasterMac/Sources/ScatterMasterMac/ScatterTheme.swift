@@ -27,7 +27,31 @@ enum ScatterTheme {
     static let ritualTint = Color(lightHex: 0xE4EFEA, darkHex: 0x1A2D28)
     static let rewardBrass = Color(lightHex: 0x9A7426, darkHex: 0xD1AE5E)
     static let rewardTint = Color(lightHex: 0xF5EEDB, darkHex: 0x2C2518)
+    static let ideaCobalt = Color(lightHex: 0x3F4F9E, darkHex: 0x8FA2FF)
+    static let ideaTint = Color(lightHex: 0xEAEFFD, darkHex: 0x20263D)
+    static let gratitudeRose = Color(lightHex: 0xA84A5C, darkHex: 0xE68A9B)
+    static let gratitudeTint = Color(lightHex: 0xF9ECEF, darkHex: 0x351E24)
     static let crimsonNote = Color(lightHex: 0x9E3A36, darkHex: 0xE07A76)
+
+    static func accent(for bucket: BucketType) -> Color {
+        switch bucket {
+        case .dailyRitual: ritualTeal
+        case .milestoneReward: rewardBrass
+        case .highValueIdeas: ideaCobalt
+        case .gratitude: gratitudeRose
+        case .others: graphite
+        }
+    }
+
+    static func tint(for bucket: BucketType) -> Color {
+        switch bucket {
+        case .dailyRitual: ritualTint
+        case .milestoneReward: rewardTint
+        case .highValueIdeas: ideaTint
+        case .gratitude: gratitudeTint
+        case .others: inset
+        }
+    }
 }
 
 extension ThemePreference {

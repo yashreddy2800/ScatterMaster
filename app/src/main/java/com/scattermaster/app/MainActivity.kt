@@ -11,8 +11,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import com.google.android.gms.auth.api.identity.Identity
+import com.scattermaster.app.sync.GoogleOAuthDriveSync
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -20,15 +23,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoGraph
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Redeem
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -39,6 +47,7 @@ import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Redeem
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -53,8 +62,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,7 +76,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -79,14 +89,16 @@ import com.scattermaster.app.capture.VoiceWakeService
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.CaptureWithTrace
 import com.scattermaster.app.data.model.ThemePreference
+import com.scattermaster.app.sync.RewordRetryWorker
 import com.scattermaster.app.ui.ScatterViewModel
 import com.scattermaster.app.ui.components.QuickCaptureSheet
 import com.scattermaster.app.ui.components.TraceInspectorSheet
+import com.scattermaster.app.ui.screens.AnalyticsScreen
 import com.scattermaster.app.ui.screens.CaptureSetupSheet
+import com.scattermaster.app.ui.screens.ExportScreen
 import com.scattermaster.app.ui.screens.IngestSheet
 import com.scattermaster.app.ui.screens.OnboardingWizardDialog
 import com.scattermaster.app.ui.screens.RewardsScreen
-import com.scattermaster.app.ui.screens.RhythmBridgeScreen
 import com.scattermaster.app.ui.screens.RitualsScreen
 import com.scattermaster.app.ui.screens.StreamScreen
 import com.scattermaster.app.ui.theme.ScatterMasterTheme
@@ -98,14 +110,65 @@ private enum class ScatterTab(
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
 ) {
-    STREAM("Stream", Icons.Rounded.EditNote, Icons.Outlined.EditNote),
+    STREAM("Notebook", Icons.Rounded.EditNote, Icons.Outlined.EditNote),
     RITUALS("Rituals", Icons.Rounded.CheckCircle, Icons.Outlined.CheckCircle),
     REWARDS("Rewards", Icons.Rounded.Redeem, Icons.Outlined.Redeem),
-    RHYTHM("Rhythm", Icons.Rounded.AutoGraph, Icons.Outlined.AutoGraph),
+    ANALYTICS("Analytics", Icons.Rounded.AutoGraph, Icons.Outlined.AutoGraph),
+    EXPORT("Export", Icons.Rounded.Share, Icons.Outlined.Share),
 }
 
 class MainActivity : ComponentActivity() {
     private val vm: ScatterViewModel by viewModels()
+
+    private val googleAuthLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            runCatching {
+                val authRes = Identity.getAuthorizationClient(this)
+                    .getAuthorizationResultFromIntent(result.data)
+                val accessToken = authRes.accessToken.orEmpty()
+                if (accessToken.isNotBlank()) {
+                    vm.completeNativeGoogleAuth(accessToken)
+                } else {
+                    vm.setStatusBanner("Google authorization completed with no access token.")
+                }
+            }.onFailure { err ->
+                vm.setStatusBanner(err.message ?: "Google authorization failed")
+            }
+        } else {
+            vm.setStatusBanner("Google sign-in cancelled")
+        }
+    }
+
+    private fun startNativeGoogleSignIn(clientId: String) {
+        if (clientId.isNotBlank()) {
+            vm.settingsStore.update { it.copy(googleClientId = clientId.trim()) }
+        }
+        Identity.getAuthorizationClient(this)
+            .authorize(GoogleOAuthDriveSync.nativeAuthorizationRequest())
+            .addOnSuccessListener { authResult ->
+                val pending = authResult.pendingIntent
+                if (authResult.hasResolution() && pending != null) {
+                    runCatching {
+                        googleAuthLauncher.launch(IntentSenderRequest.Builder(pending).build())
+                    }.onFailure {
+                        vm.startGoogleOAuth(clientId)
+                    }
+                } else {
+                    val token = authResult.accessToken.orEmpty()
+                    if (token.isNotBlank()) {
+                        vm.completeNativeGoogleAuth(token)
+                    } else {
+                        vm.startGoogleOAuth(clientId)
+                    }
+                }
+            }
+            .addOnFailureListener { err ->
+                val msg = err.localizedMessage ?: "Google Play Services auth unavailable"
+                vm.setStatusBanner("Google sign-in failed: $msg")
+            }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -123,7 +186,11 @@ class MainActivity : ComponentActivity() {
                 themePreference = settings.themePreference,
                 designPreset = settings.designPreset,
             ) {
-                ScatterMasterRoot(vm = vm, isDarkTheme = darkTheme)
+                ScatterMasterRoot(
+                    vm = vm,
+                    isDarkTheme = darkTheme,
+                    onStartGoogleOAuth = ::startNativeGoogleSignIn,
+                )
             }
         }
     }
@@ -146,13 +213,16 @@ class MainActivity : ComponentActivity() {
 private fun ScatterMasterRoot(
     vm: ScatterViewModel,
     isDarkTheme: Boolean,
+    onStartGoogleOAuth: (String) -> Unit,
 ) {
     val context = LocalContext.current
 
     val allCaptures by vm.captures.collectAsState()
     val filteredCaptures by vm.filteredCaptures.collectAsState()
+    val bucketCounts by vm.bucketCounts.collectAsState()
     val rituals by vm.rituals.collectAsState()
     val todayCheckIns by vm.todayCheckIns.collectAsState()
+    val allCheckIns by vm.allCheckIns.collectAsState()
     val rewards by vm.rewards.collectAsState()
     val settings by vm.settings.collectAsState()
     val voiceWakeState by vm.voiceWakeState.collectAsState()
@@ -170,7 +240,6 @@ private fun ScatterMasterRoot(
     val sttCatalogStatus by vm.sttCatalogStatus.collectAsState()
     val isVerifyingSttKey by vm.isVerifyingSttKey.collectAsState()
     val isVerifyingAiKey by vm.isVerifyingAiKey.collectAsState()
-    val isVerifyingPicovoice by vm.isVerifyingPicovoice.collectAsState()
     val localLlmInstallStates by vm.localLlmInstallStates.collectAsState()
     val isVerifyingLocalLlm by vm.isVerifyingLocalLlm.collectAsState()
     val kwsInstallState by vm.kwsInstallState.collectAsState()
@@ -268,79 +337,113 @@ private fun ScatterMasterRoot(
         containerColor = MaterialTheme.colorScheme.surface,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-                title = {
-                    Column {
+            val isListening = voiceWakeState.mode == VoiceWakeMode.LISTENING_FOR_WAKE ||
+                voiceWakeState.mode == VoiceWakeMode.CAPTURING_THOUGHT
+            Surface(color = MaterialTheme.colorScheme.surface) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
                             text = "ScatterMaster",
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                        Text(
-                            text = "$todayFormatted · ${allCaptures.size} captured",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                actions = {
-                    val isListening = voiceWakeState.mode == VoiceWakeMode.LISTENING_FOR_WAKE ||
-                        voiceWakeState.mode == VoiceWakeMode.CAPTURING_THOUGHT
-                    Surface(
-                        modifier = Modifier
-                            .padding(end = 4.dp)
-                            .clickable { toggleVoiceWake(!settings.voiceWakeEnabled) },
-                        color = if (isListening) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(20.dp),
-                    ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Icon(
-                                imageVector = if (isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
-                                contentDescription = "Toggle voice wake",
-                                tint = if (isListening) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = if (isListening) "Armed" else "Wake",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isListening) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            IconButton(
+                                onClick = { showIngestSheet = true },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileUpload,
+                                    contentDescription = "Import photo, video, or note",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val next = if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
+                                    vm.setThemePreference(next)
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                    contentDescription = "Toggle light or dark theme",
+                                )
+                            }
+                            IconButton(
+                                onClick = { showCaptureSetup = true },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Settings",
+                                )
+                            }
                         }
                     }
 
-                    IconButton(onClick = { showIngestSheet = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileUpload,
-                            contentDescription = "Ingest media and external text",
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            val next = if (isDarkTheme) ThemePreference.LIGHT else ThemePreference.DARK
-                            vm.setThemePreference(next)
-                        },
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = "Toggle light or dark theme",
+                        Text(
+                            text = "$todayFormatted · ${allCaptures.size} captured",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
                         )
+                        Surface(
+                            modifier = Modifier.clickable { toggleVoiceWake(!settings.voiceWakeEnabled) },
+                            color = if (isListening) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(20.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                                    contentDescription = "Toggle voice wake",
+                                    tint = if (isListening) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = if (isListening) "Armed" else "Wake",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (isListening) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
-                    IconButton(onClick = { showCaptureSetup = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = "Control Panel & Setup",
-                        )
-                    }
-                },
-            )
+                }
+            }
         },
         floatingActionButton = {
             FloatingActionButton(
@@ -385,6 +488,7 @@ private fun ScatterMasterRoot(
             when (activeTab) {
                 ScatterTab.STREAM -> StreamScreen(
                     captures = filteredCaptures,
+                    bucketCounts = bucketCounts,
                     searchQuery = searchQuery,
                     activeFilter = activeFilter,
                     synthesisReport = synthesisReport,
@@ -392,7 +496,6 @@ private fun ScatterMasterRoot(
                     onSearchChange = vm::setSearchQuery,
                     onFilterChange = vm::setStreamFilter,
                     onInspectTrace = { inspectedTraceItem = it },
-                    onToggleNotebookSync = { entry -> vm.toggleNotebookSync(entry) },
                     onDeleteCapture = vm::deleteCapture,
                     onRunSynthesis = vm::runAiSynthesis,
                     onOpenQuickCapture = {
@@ -416,18 +519,27 @@ private fun ScatterMasterRoot(
                     onClaimReward = vm::claimReward,
                     onDeleteReward = vm::deleteReward,
                 )
-                ScatterTab.RHYTHM -> RhythmBridgeScreen(
-                    analytics = analytics,
+                ScatterTab.ANALYTICS -> AnalyticsScreen(
                     captures = allCaptures,
                     synthesisReport = synthesisReport,
                     isSynthesizing = isSynthesizing,
-                    defaultPageRef = settings.defaultNotebookPage,
-                    onDefaultPageRefChange = { page ->
-                        vm.settingsStore.update { it.copy(defaultNotebookPage = page) }
-                    },
-                    onToggleNotebookSync = { entry, pageRef -> vm.toggleNotebookSync(entry, pageRef) },
                     onRunSynthesis = vm::runAiSynthesis,
-                    buildExportText = vm::buildExportText,
+                )
+                ScatterTab.EXPORT -> ExportScreen(
+                    captures = allCaptures,
+                    rituals = rituals,
+                    checkIns = allCheckIns,
+                    rewards = rewards,
+                    onImportJsonUri = { uri ->
+                        val raw = runCatching {
+                            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        }.getOrNull()
+                        if (!raw.isNullOrBlank()) {
+                            vm.importNativeJson(raw)
+                        } else {
+                            vm.setStatusBanner("Could not read selected JSON file")
+                        }
+                    },
                 )
             }
         }
@@ -446,7 +558,7 @@ private fun ScatterMasterRoot(
                 startVoiceImmediately = startVoiceInSheet,
                 hasMicPermission = hasMicPermission,
                 onRequestMicPermission = { requestCapturePermissions() },
-                onSave = { text, source, device, wavPath, sttEngine ->
+                onSave = { text, source, device, wavPath, sttEngine, rewordPending, rawUnreworded ->
                     vm.captureThought(
                         text = text,
                         source = source,
@@ -454,7 +566,12 @@ private fun ScatterMasterRoot(
                         bucketOverride = null,
                         audioFilePath = wavPath,
                         transcriptionEngine = sttEngine,
+                        rewordPending = rewordPending,
+                        rawUnrewordedText = rawUnreworded,
                     )
+                    if (rewordPending) {
+                        RewordRetryWorker.enqueue(context)
+                    }
                     quickCaptureSource = null
                 },
                 onDismiss = { quickCaptureSource = null },
@@ -473,14 +590,14 @@ private fun ScatterMasterRoot(
                 onExtractVideo = vm::extractVideoNote,
                 previewClassify = vm::previewClassify,
                 previewPlacement = vm::previewDateAndPlacement,
-                onImportThought = { text, source, mediaSummary, bucketOverride ->
-                    vm.captureThought(
+                onImportThought = { text, source, mediaSummary, bucketOverride, splitMultiple, notebookPageRef ->
+                    vm.captureIngestedItems(
                         text = text,
                         source = source,
-                        audioDeviceName = null,
-                        bucketOverride = bucketOverride,
-                        resolveDatesAndPlacement = true,
                         mediaSummary = mediaSummary,
+                        bucketOverride = bucketOverride,
+                        splitMultiple = splitMultiple,
+                        notebookPageRef = notebookPageRef,
                     )
                     showIngestSheet = false
                 },
@@ -505,8 +622,14 @@ private fun ScatterMasterRoot(
                 onOverrideBucket = { nextBucket ->
                     vm.overrideBucket(liveItem.entry.id, nextBucket)
                 },
+                onToggleAssignedBucket = { bucket ->
+                    vm.toggleAssignedBucket(liveItem.entry.id, bucket)
+                },
                 onReclassifyWithAi = {
                     vm.reclassifyEntry(liveItem.entry.id)
+                },
+                onRetryPendingReword = {
+                    vm.retryPendingReword(liveItem.entry.id)
                 },
                 onPromoteToRitual = {
                     vm.promoteToRitual(liveItem.entry)
@@ -521,16 +644,22 @@ private fun ScatterMasterRoot(
                     )
                     inspectedTraceItem = null
                 },
+                onDeleteCapture = {
+                    vm.deleteCapture(liveItem.entry.id)
+                    inspectedTraceItem = null
+                },
                 onDismiss = { inspectedTraceItem = null },
             )
         }
     }
 
     if (showCaptureSetup) {
-        ModalBottomSheet(
+        Dialog(
             onDismissRequest = { showCaptureSetup = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
         ) {
             CaptureSetupSheet(
                 settings = settings,
@@ -546,7 +675,6 @@ private fun ScatterMasterRoot(
                 sttCatalogStatus = sttCatalogStatus,
                 isVerifyingSttKey = isVerifyingSttKey,
                 isVerifyingAiKey = isVerifyingAiKey,
-                isVerifyingPicovoice = isVerifyingPicovoice,
                 localLlmInstallStates = localLlmInstallStates,
                 isVerifyingLocalLlm = isVerifyingLocalLlm,
                 kwsInstallState = kwsInstallState,
@@ -558,13 +686,17 @@ private fun ScatterMasterRoot(
                 onSetBubbleStyle = vm::setFloatingBubbleStyle,
                 onSetShakeToWake = vm::setShakePhoneToWakeBubble,
                 onWakeSnoozedBubbleNow = vm::wakeSnoozedBubbleNow,
+                onSetHapticPrefs = vm::setHapticPrefs,
+                onSetAutoSaveHandsFree = vm::setAutoSaveHandsFreeEnabled,
                 onSetWakeListenMode = vm::setWakeListenMode,
                 onStartTimedWakeSession = vm::startTimedWakeSession,
                 onInstallKwsWakeModel = vm::installKwsWakeModel,
                 onUninstallKwsWakeModel = vm::uninstallKwsWakeModel,
                 onSetTranscriptionMode = vm::setTranscriptionMode,
                 onVerifyAndSaveSttKey = vm::verifyAndSaveTranscriptionKey,
-                onVerifyPicovoiceKey = vm::verifyPicovoiceAccessKey,
+                onAddBackupSttKey = vm::addBackupTranscriptionKey,
+                onRemoveSttKey = vm::removeTranscriptionKey,
+                onPromoteSttKey = vm::promoteTranscriptionKey,
                 onRefreshSttCatalog = vm::refreshDynamicSttCatalog,
                 onDownloadLocalSttModel = vm::downloadLocalSttModel,
                 onCancelLocalSttDownload = vm::cancelLocalSttDownload,
@@ -572,7 +704,12 @@ private fun ScatterMasterRoot(
                 onUninstallLocalSttModel = vm::uninstallLocalSttModel,
                 onSetAiEngineMode = vm::setAiEngineMode,
                 onVerifyAndFetchAiModels = vm::verifyAndFetchAiModels,
+                onAddBackupAiKey = vm::addBackupAiKey,
+                onRemoveAiKey = vm::removeAiKey,
+                onPromoteAiKey = vm::promoteAiKey,
                 onSelectAiModel = vm::selectAiModel,
+                onAddVisionKey = vm::addVisionKey,
+                onRemoveVisionKey = vm::removeVisionKey,
                 onSelectLocalLlm = vm::selectLocalLlmModel,
                 onDownloadLocalLlmModel = vm::downloadLocalLlmModel,
                 onCancelLocalLlmDownload = vm::cancelLocalLlmDownload,
@@ -580,11 +717,12 @@ private fun ScatterMasterRoot(
                 onVerifyLocalLlm = vm::verifyLocalLlm,
                 onRewordingChange = vm::setRewordingEnabled,
                 onReclassifyPending = vm::reclassifyPendingWithAi,
+                onResetDecisionPrompt = vm::resetDecisionPromptToDefaults,
                 onOpenOnboardingWizard = {
                     showCaptureSetup = false
                     forceShowOnboarding = true
                 },
-                onStartGoogleOAuth = vm::startGoogleOAuth,
+                onStartGoogleOAuth = onStartGoogleOAuth,
                 onSyncNow = vm::syncNow,
                 onSignOutGoogle = vm::signOutGoogle,
                 onSetAutoSyncPrefs = vm::setAutoSyncPreferences,
@@ -603,7 +741,6 @@ private fun ScatterMasterRoot(
             hasOverlayPermission = hasOverlayPermission,
             isVerifyingSttKey = isVerifyingSttKey,
             isVerifyingAiKey = isVerifyingAiKey,
-            isVerifyingPicovoice = isVerifyingPicovoice,
             isSyncing = isSyncing,
             kwsInstallState = kwsInstallState,
             localSttModels = localSttModels,
@@ -611,9 +748,14 @@ private fun ScatterMasterRoot(
             onRefreshPermissions = { permissionTick++ },
             onRequestRuntimePermissions = { requestCapturePermissions() },
             onVerifyAndSaveSttKey = vm::verifyAndSaveTranscriptionKey,
+            onAddBackupSttKey = vm::addBackupTranscriptionKey,
+            onRemoveSttKey = vm::removeTranscriptionKey,
             onVerifyAndFetchAiModels = vm::verifyAndFetchAiModels,
+            onAddBackupAiKey = vm::addBackupAiKey,
+            onRemoveAiKey = vm::removeAiKey,
             onSelectAiModel = vm::selectAiModel,
-            onVerifyPicovoiceKey = vm::verifyPicovoiceAccessKey,
+            onAddVisionKey = vm::addVisionKey,
+            onRemoveVisionKey = vm::removeVisionKey,
             onSelectLocalSttModel = vm::selectLocalSttModel,
             onDownloadLocalSttModel = vm::downloadLocalSttModel,
             onSetTranscriptionMode = vm::setTranscriptionMode,

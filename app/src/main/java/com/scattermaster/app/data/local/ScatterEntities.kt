@@ -8,6 +8,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Relation
 import androidx.room.TypeConverter
 import com.scattermaster.app.data.model.BucketType
+import com.scattermaster.app.data.model.BucketWordSpan
 import com.scattermaster.app.data.model.CaptureEntry
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.CaptureWithTrace
@@ -50,6 +51,8 @@ data class CaptureEntryEntity(
     val relatedEntryIds: List<String> = emptyList(),
     val audioFilePath: String? = null,
     val transcriptionEngine: String? = null,
+    val rewordPending: Boolean = false,
+    val rawUnrewordedText: String? = null,
 )
 
 @Entity(
@@ -86,6 +89,10 @@ data class ClassificationTraceEntity(
     val placementSummary: String? = null,
     val crossReferencedEntryIds: List<String> = emptyList(),
     val crossReferenceSummary: String? = null,
+    val ideaScore: Float = 0f,
+    val gratitudeScore: Float = 0f,
+    val assignedBuckets: List<BucketType> = emptyList(),
+    val bucketSpans: List<BucketWordSpan> = emptyList(),
 )
 
 data class CaptureWithTraceRow(
@@ -168,7 +175,27 @@ class ScatterTypeConverters {
     fun fromBucket(value: BucketType): String = value.name
 
     @TypeConverter
-    fun toBucket(value: String): BucketType = BucketType.valueOf(value)
+    fun toBucket(value: String): BucketType =
+        runCatching { BucketType.valueOf(value) }.getOrDefault(BucketType.OTHERS)
+
+    @TypeConverter
+    fun fromBucketList(value: List<BucketType>): String =
+        json.encodeToString(value.map { it.name })
+
+    @TypeConverter
+    fun toBucketList(value: String): List<BucketType> =
+        runCatching {
+            json.decodeFromString<List<String>>(value)
+                .mapNotNull { name -> runCatching { BucketType.valueOf(name) }.getOrNull() }
+        }.getOrDefault(emptyList())
+
+    @TypeConverter
+    fun fromBucketSpanList(value: List<BucketWordSpan>): String =
+        json.encodeToString(value)
+
+    @TypeConverter
+    fun toBucketSpanList(value: String): List<BucketWordSpan> =
+        runCatching { json.decodeFromString<List<BucketWordSpan>>(value) }.getOrDefault(emptyList())
 
     @TypeConverter
     fun fromSource(value: CaptureSource): String = value.name
@@ -218,6 +245,8 @@ fun CaptureEntryEntity.toDomain() = CaptureEntry(
     relatedEntryIds = relatedEntryIds,
     audioFilePath = audioFilePath,
     transcriptionEngine = transcriptionEngine,
+    rewordPending = rewordPending,
+    rawUnrewordedText = rawUnrewordedText,
 )
 
 fun CaptureEntry.toEntity() = CaptureEntryEntity(
@@ -242,6 +271,8 @@ fun CaptureEntry.toEntity() = CaptureEntryEntity(
     relatedEntryIds = relatedEntryIds,
     audioFilePath = audioFilePath,
     transcriptionEngine = transcriptionEngine,
+    rewordPending = rewordPending,
+    rawUnrewordedText = rawUnrewordedText,
 )
 
 fun ClassificationTraceEntity.toDomain() = ClassificationTrace(
@@ -266,6 +297,10 @@ fun ClassificationTraceEntity.toDomain() = ClassificationTrace(
     placementSummary = placementSummary,
     crossReferencedEntryIds = crossReferencedEntryIds,
     crossReferenceSummary = crossReferenceSummary,
+    ideaScore = ideaScore,
+    gratitudeScore = gratitudeScore,
+    assignedBuckets = assignedBuckets.ifEmpty { listOf(finalBucket) },
+    bucketSpans = bucketSpans,
 )
 
 fun ClassificationTrace.toEntity() = ClassificationTraceEntity(
@@ -290,6 +325,10 @@ fun ClassificationTrace.toEntity() = ClassificationTraceEntity(
     placementSummary = placementSummary,
     crossReferencedEntryIds = crossReferencedEntryIds,
     crossReferenceSummary = crossReferenceSummary,
+    ideaScore = ideaScore,
+    gratitudeScore = gratitudeScore,
+    assignedBuckets = assignedBuckets.ifEmpty { listOf(finalBucket) },
+    bucketSpans = bucketSpans,
 )
 
 fun CaptureWithTraceRow.toDomain() = CaptureWithTrace(

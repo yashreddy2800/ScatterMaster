@@ -14,7 +14,6 @@ enum class LocalModelKind(val displayEngine: String, val supportsTrueStreaming: 
     DOLPHIN("Sherpa-ONNX Dolphin", false),
     NEMO_CTC("Sherpa-ONNX NeMo CTC", false),
     PARAFORMER("Sherpa-ONNX Paraformer", false),
-    PICOVOICE_CHEETAH("Picovoice Cheetah Streaming", true),
     NATIVE_SPEECH_RECOGNIZER("Android Built-In SpeechRecognizer", true),
 }
 
@@ -76,11 +75,9 @@ object LocalModelCatalog {
     const val UNCACHED_DECODER = "uncached_decoder.onnx"
     const val CACHED_DECODER = "cached_decoder.onnx"
     const val MERGED_DECODER = "merged_decoder.onnx"
-    const val CHEETAH_MODEL = "cheetah_params.pv"
 
     private const val DICTATE_REL = "https://github.com/DevEmperor/DictateKeyboard/releases/download/whisper-models-v1"
     private const val SHERPA_REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
-    private const val PICOVOICE_RAW = "https://raw.githubusercontent.com/Picovoice/cheetah/master/lib/common"
 
     val VAD_FILE = LocalModelFile(
         url = "$DICTATE_REL/silero_vad.onnx",
@@ -132,35 +129,8 @@ object LocalModelCatalog {
         )
     }
 
-    private fun cheetahSpec(
-        idSuffix: String,
-        name: String,
-        fileName: String,
-        bytes: Long,
-        langLabel: String,
-        recommended: Boolean = false,
-    ): LocalModelSpec = LocalModelSpec(
-        id = "cheetah-$idSuffix",
-        name = name,
-        engineLabel = "Picovoice Cheetah Streaming (AccessKey)",
-        kind = LocalModelKind.PICOVOICE_CHEETAH,
-        speedRating = 9.7f,
-        speedNote = "Ultra-low latency true streaming",
-        accuracyRating = 9.0f,
-        accuracyNote = "Punctuated streaming ($langLabel)",
-        trueStreaming = true,
-        sizeBytes = bytes,
-        multilingual = false,
-        languagesLabel = langLabel,
-        quantizationRuntime = "Picovoice Cheetah 4.3.1 · Native ARM (.pv)",
-        recommendedFor = if (recommended) "Fastest punctuated true-streaming offline dictation (requires free Picovoice AccessKey)" else "Picovoice Cheetah streaming ($langLabel)",
-        isRecommended = recommended,
-        maxSegmentSeconds = 600,
-        files = listOf(LocalModelFile("$PICOVOICE_RAW/$fileName", CHEETAH_MODEL, bytes)),
-    )
-
     val CURATED_MODELS: List<LocalModelSpec> = listOf(
-        // --- Built-in & Picovoice Streaming ---
+        // --- Built-in Zero-Download Continuous Wrapper ---
         LocalModelSpec(
             id = "android-native-speech-continuous",
             name = "Android Built-In SpeechRecognizer (Continuous)",
@@ -179,15 +149,6 @@ object LocalModelCatalog {
             isRecommended = true,
             maxSegmentSeconds = 600,
         ),
-        cheetahSpec("en", "Picovoice Cheetah English", "cheetah_params.pv", 35_741_508L, "English (en)", recommended = true),
-        cheetahSpec("de", "Picovoice Cheetah German", "cheetah_params_de.pv", 33_164_225L, "German (de)"),
-        cheetahSpec("es", "Picovoice Cheetah Spanish", "cheetah_params_es.pv", 32_160_001L, "Spanish (es)"),
-        cheetahSpec("fr", "Picovoice Cheetah French", "cheetah_params_fr.pv", 32_737_178L, "French (fr)"),
-        cheetahSpec("pt", "Picovoice Cheetah Portuguese", "cheetah_params_pt.pv", 32_868_568L, "Portuguese (pt)"),
-        cheetahSpec("it", "Picovoice Cheetah Italian", "cheetah_params_it.pv", 33_464_272L, "Italian (it)"),
-        cheetahSpec("ja", "Picovoice Cheetah Japanese", "cheetah_params_ja.pv", 27_998_479L, "Japanese (ja)"),
-        cheetahSpec("ko", "Picovoice Cheetah Korean", "cheetah_params_ko.pv", 32_420_613L, "Korean (ko)"),
-        cheetahSpec("zh", "Picovoice Cheetah Chinese", "cheetah_params_zh.pv", 27_951_833L, "Chinese (zh)"),
         // --- True Streaming (Yes) ---
         krokoSpec(
             lang = "en",

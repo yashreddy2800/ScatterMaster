@@ -50,6 +50,10 @@ public struct ClassificationOutcome: Sendable, Equatable {
     public let confidence: Float
     public let ritualScore: Float
     public let rewardScore: Float
+    public let ideaScore: Float
+    public let gratitudeScore: Float
+    public let assignedBuckets: [BucketType]
+    public let bucketSpans: [BucketWordSpan]
     public let matchedSignals: [String]
     public let reasoningSummary: String
     public let engine: String
@@ -64,6 +68,10 @@ public struct ClassificationOutcome: Sendable, Equatable {
         confidence: Float,
         ritualScore: Float,
         rewardScore: Float,
+        ideaScore: Float = 0,
+        gratitudeScore: Float = 0,
+        assignedBuckets: [BucketType]? = nil,
+        bucketSpans: [BucketWordSpan] = [],
         matchedSignals: [String],
         reasoningSummary: String,
         engine: String,
@@ -77,6 +85,11 @@ public struct ClassificationOutcome: Sendable, Equatable {
         self.confidence = confidence
         self.ritualScore = ritualScore
         self.rewardScore = rewardScore
+        self.ideaScore = ideaScore
+        self.gratitudeScore = gratitudeScore
+        let resolved = assignedBuckets ?? []
+        self.assignedBuckets = resolved.isEmpty ? [bucket] : resolved
+        self.bucketSpans = bucketSpans
         self.matchedSignals = matchedSignals
         self.reasoningSummary = reasoningSummary
         self.engine = engine
@@ -118,6 +131,16 @@ public final class OnDeviceHeuristicClassifier: Sendable {
         SignalRule(#"\b(fountain pen|ink|headphones|gadget|shoes|jacket|camera)\b"#, 0.22, "desired object reward"),
     ]
 
+    private let ideaRules: [SignalRule] = [
+        SignalRule(#"\b(idea|feature|option to|should have|what if|architecture|prototype|design|product|workflow|leverage|system|automate)\b"#, 0.34, "product/feature idea"),
+        SignalRule(#"\b(hypothesis|model|concept|insight|strategy|improve|experiment|framework|refactor)\b"#, 0.28, "insight/hypothesis"),
+    ]
+
+    private let gratitudeRules: [SignalRule] = [
+        SignalRule(#"\b(grateful|thankful|thanks|thank you|appreciate|appreciation|blessed|fortunate|lucky|kindness|helped me)\b"#, 0.38, "gratitude expression"),
+        SignalRule(#"\b(glad|warmth|joy|cherish|wonderful|peaceful moment|shoutout)\b"#, 0.24, "savoring moment"),
+    ]
+
     private let tagKeywords: [(String, String)] = [
         ("walk", "walk"),
         ("morning", "morning"),
@@ -133,59 +156,66 @@ public final class OnDeviceHeuristicClassifier: Sendable {
         ("focus", "focus"),
         ("milestone", "milestone"),
         ("streak", "streak"),
+        ("idea", "idea"),
+        ("grateful", "gratitude"),
+        ("thank", "gratitude"),
+        ("copy", "copy"),
     ]
 
     public init() {}
 
-    public func classify(_ rawText: String, pendingReason: String? = nil) -> ClassificationOutcome {
+    public func classify(
+        _ rawText: String,
+        promptSettings: DecisionPromptSettings = DecisionPromptSettings(),
+        pendingReason: String? = nil
+    ) -> ClassificationOutcome {
         let start = DispatchTime.now().uptimeNanoseconds
-        let normalized = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.lowercased()
 
-        var ritualRaw: Float = 0.12
-        var rewardRaw: Float = 0.10
-        var ritualHits: [String] = []
-        var rewardHits: [String] = []
+        let ritualEval = evaluateBucket(.dailyRitual, rawText: trimmed, rules: ritualRules, settings: promptSettings)
+        let rewardEval = evaluateBucket(.milestoneReward, rawText: trimmed, rules: rewardRules, settings: promptSettings)
+        let ideaEval = evaluateBucket(.highValueIdeas, rawText: trimmed, rules: ideaRules, settings: promptSettings)
+        let gratitudeEval = evaluateBucket(.gratitude, rawText: trimmed, rules: gratitudeRules, settings: promptSettings)
 
-        for rule in ritualRules {
-            if let match = rule.pattern.firstMatch(in: normalized, range: range),
-               let swiftRange = Range(match.range, in: normalized)
-            {
-                ritualRaw += rule.weight
-                ritualHits.append("\(rule.label): '\(normalized[swiftRange])'")
-            }
-        }
-        for rule in rewardRules {
-            if let match = rule.pattern.firstMatch(in: normalized, range: range),
-               let swiftRange = Range(match.range, in: normalized)
-            {
-                rewardRaw += rule.weight
-                rewardHits.append("\(rule.label): '\(normalized[swiftRange])'")
-            }
-        }
+        let total = max(0.01, ritualEval.raw + rewardEval.raw + ideaEval.raw + gratitudeEval.raw)
+        let ritualScore = min(0.95, max(0.02, ritualEval.raw / total))
+        let rewardScore = min(0.95, max(0.02, rewardEval.raw / total))
+        let ideaScore = min(0.95, max(0.02, ideaEval.raw / total))
+        let gratitudeScore = min(0.95, max(0.02, gratitudeEval.raw / total))
 
-        let total = max(0.01, ritualRaw + rewardRaw)
-        let ritualScore = min(0.95, max(0.05, ritualRaw / total))
-        let rewardScore = min(0.95, max(0.05, rewardRaw / total))
-        let bucket: BucketType = rewardRaw > ritualRaw ? .milestoneReward : .dailyRitual
-        let margin = abs(ritualScore - rewardScore)
-        let confidence = min(0.96, max(0.52, 0.54 + margin * 0.48))
+        let ranked: [(BucketType, Float, [String])] = [
+            (.dailyRitual, ritualEval.raw, ritualEval.hits),
+            (.milestoneReward, rewardEval.raw, rewardEval.hits),
+            (.highValueIdeas, ideaEval.raw, ideaEval.hits),
+            (.gratitude, gratitudeEval.raw, gratitudeEval.hits),
+        ].sorted { $0.1 > $1.1 }
 
-        let matchedSignals: [String]
-        let reasoning: String
-        switch bucket {
+        let qualifying = ranked.filter { $0.1 >= 0.22 }.map(\.0)
+        let assignedBuckets: [BucketType] = qualifying.isEmpty ? [.others] : qualifying
+        let primaryBucket: BucketType = assignedBuckets.first ?? .others
+
+        let spans = (ritualEval.spans + rewardEval.spans + ideaEval.spans + gratitudeEval.spans)
+            .filter { assignedBuckets.contains($0.bucket) }
+
+        let topRaw = ranked.first?.1 ?? 0
+        let confidence: Float = primaryBucket == .others
+            ? 0.62
+            : min(0.96, max(0.55, 0.56 + topRaw * 0.45))
+
+        let allHits = (ranked.flatMap(\.2))
+        let matchedSignals = allHits.isEmpty ? ["neutral memo / general note"] : Array(allHits.prefix(4))
+        let reasoning: String = switch primaryBucket {
         case .dailyRitual:
-            let combined = ritualHits + Array(rewardHits.prefix(1))
-            matchedSignals = combined.isEmpty ? ["default action bias: repeatable personal note"] : combined
-            reasoning = ritualHits.isEmpty
-                ? "Classified as a Daily Ritual as a low-friction everyday habit candidate; adjust to Milestone Reward if meant as a gated treat."
-                : "Classified as a Daily Ritual because it expresses a repeatable micro-practice (\(ritualHits.prefix(2).joined(separator: ", ")))."
+            "Matched repeatable 1% ritual cues (\(ritualEval.hits.prefix(2).joined(separator: ", ")))."
         case .milestoneReward:
-            let combined = rewardHits + Array(ritualHits.prefix(1))
-            matchedSignals = combined.isEmpty ? ["reward phrasing bias"] : combined
-            reasoning = rewardHits.isEmpty
-                ? "Classified as a Milestone Reward based on reward-oriented phrasing."
-                : "Classified as a Milestone Reward because it points to an earned treat or milestone-gated outcome (\(rewardHits.prefix(2).joined(separator: ", ")))."
+            "Matched milestone-gated reward phrasing (\(rewardEval.hits.prefix(2).joined(separator: ", ")))."
+        case .highValueIdeas:
+            "Matched high-value idea or product insight signals (\(ideaEval.hits.prefix(2).joined(separator: ", ")))."
+        case .gratitude:
+            "Matched expression of gratitude or appreciation (\(gratitudeEval.hits.prefix(2).joined(separator: ", ")))."
+        case .others:
+            "No strong Ritual, Reward, Idea, or Gratitude trigger matched; routed to Others."
         }
 
         var tags: [String] = []
@@ -199,10 +229,14 @@ public final class OnDeviceHeuristicClassifier: Sendable {
             ? "Pending AI Judgment (\(pendingReason!))"
             : "On-Device Scatterfocus Heuristic"
         return ClassificationOutcome(
-            bucket: bucket,
+            bucket: primaryBucket,
             confidence: confidence,
             ritualScore: ritualScore,
             rewardScore: rewardScore,
+            ideaScore: ideaScore,
+            gratitudeScore: gratitudeScore,
+            assignedBuckets: assignedBuckets,
+            bucketSpans: spans,
             matchedSignals: matchedSignals,
             reasoningSummary: reasoning,
             engine: engineLabel,
@@ -210,6 +244,43 @@ public final class OnDeviceHeuristicClassifier: Sendable {
             suggestedTags: tags,
             latencyMs: elapsedMs
         )
+    }
+
+    private func evaluateBucket(
+        _ bucket: BucketType,
+        rawText: String,
+        rules: [SignalRule],
+        settings: DecisionPromptSettings
+    ) -> (raw: Float, hits: [String], spans: [BucketWordSpan]) {
+        var score: Float = 0.0
+        var hits: [String] = []
+        var spans: [BucketWordSpan] = []
+        let nsRange = NSRange(rawText.startIndex..<rawText.endIndex, in: rawText)
+
+        for rule in rules {
+            if let match = rule.pattern.firstMatch(in: rawText, range: nsRange),
+               let swiftRange = Range(match.range, in: rawText)
+            {
+                score += rule.weight
+                let phrase = String(rawText[swiftRange])
+                hits.append("\(rule.label): '\(phrase)'")
+                let start = rawText.distance(from: rawText.startIndex, to: swiftRange.lowerBound)
+                let end = rawText.distance(from: rawText.startIndex, to: swiftRange.upperBound)
+                spans.append(BucketWordSpan(bucket: bucket, phrase: phrase, startIndex: start, endIndex: end, reason: rule.label))
+            }
+        }
+
+        for term in DecisionPromptConfig.customTerms(for: bucket, settings: settings) {
+            if let range = rawText.range(of: term, options: .caseInsensitive) {
+                score += 0.25
+                let phrase = String(rawText[range])
+                hits.append("custom criterion: '\(phrase)'")
+                let start = rawText.distance(from: rawText.startIndex, to: range.lowerBound)
+                let end = rawText.distance(from: rawText.startIndex, to: range.upperBound)
+                spans.append(BucketWordSpan(bucket: bucket, phrase: phrase, startIndex: start, endIndex: end, reason: "Matches user definition"))
+            }
+        }
+        return (score, hits, spans)
     }
 }
 
@@ -243,11 +314,21 @@ public final class GeminiFreeTierClassifier: Sendable {
         let temperature: Double
     }
 
+    private struct SpanDTO: Decodable {
+        let bucket: String?
+        let phrase: String?
+        let reason: String?
+    }
+
     private struct ClassificationDTO: Decodable {
         let bucket: String?
+        let buckets: [String]?
+        let spans: [SpanDTO]?
         let confidence: Float?
         let ritualScore: Float?
         let rewardScore: Float?
+        let ideaScore: Float?
+        let gratitudeScore: Float?
         let matchedSignals: [String]?
         let reasoningSummary: String?
         let crossReferencedEntryIds: [String]?
@@ -327,11 +408,12 @@ public final class GeminiFreeTierClassifier: Sendable {
         targetTimestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         apiKey: String,
         provider: MacAiProvider = .unknown,
-        model: String
+        model: String,
+        promptSettings: DecisionPromptSettings = DecisionPromptSettings()
     ) async -> ClassificationOutcome {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else {
-            return fallback.classify(rawText, pendingReason: "No AI Key Configured")
+            return fallback.classify(rawText, promptSettings: promptSettings, pendingReason: "No AI Key Configured")
         }
 
         let resolvedProvider = provider == .unknown ? MacAiProvider.detect(apiKey: cleanKey) : provider
@@ -358,23 +440,7 @@ public final class GeminiFreeTierClassifier: Sendable {
         let rewardsBlock = rewards.prefix(12).map { "- reward=\"\($0.title.prefix(80))\" milestone=\"\($0.milestoneTitle.prefix(80))\" (\($0.completedSteps)/\($0.targetSteps))" }.joined(separator: "\n")
 
         let start = DispatchTime.now().uptimeNanoseconds
-        let systemPrompt = """
-        You are ScatterMaster's cross-referencing judgment engine. Classify the thought into EXACTLY one bucket:
-        - "DAILY_RITUAL": recurring 1% habit, practice, routine cue, or attention boundary.
-        - "MILESTONE_REWARD": milestone-gated treat, reward, purchase, milestone marker, or earned rest.
-
-        Cross-reference previous notes, forward/adjacent notes, related notes, Daily Rituals, and Milestone Rewards below before deciding.
-        Return strict JSON with keys:
-        - "bucket": "DAILY_RITUAL" or "MILESTONE_REWARD"
-        - "confidence": number 0.0..1.0
-        - "ritualScore": number 0.0..1.0
-        - "rewardScore": number 0.0..1.0
-        - "matchedSignals": array of 2-4 concise phrases
-        - "reasoningSummary": 1-2 sentences
-        - "crossReferencedEntryIds": array of exact IDs from Timeline Notes that influenced your judgment
-        - "crossReferenceSummary": 1 sentence explaining the cross-reference context
-        - "tags": up to 3 short lowercase tags
-        """
+        let systemPrompt = DecisionPromptConfig.buildSystemPrompt(settings: promptSettings)
 
         let userPrompt = """
         Target Thought:
@@ -399,18 +465,44 @@ public final class GeminiFreeTierClassifier: Sendable {
                 userPrompt: userPrompt
             )
             guard let innerData = jsonText.data(using: .utf8) else {
-                return fallback.classify(rawText, pendingReason: "Invalid JSON")
+                return fallback.classify(rawText, promptSettings: promptSettings, pendingReason: "Invalid JSON")
             }
             let dto = try JSONDecoder().decode(ClassificationDTO.self, from: innerData)
-            let bucket: BucketType = (dto.bucket ?? "").uppercased() == "MILESTONE_REWARD" ? .milestoneReward : .dailyRitual
+            let primary = parseBucket(dto.bucket) ?? .others
+            let parsedAssigned = (dto.buckets ?? [])
+                .compactMap(parseBucket)
+                .reduce(into: [BucketType]()) { acc, b in if !acc.contains(b) { acc.append(b) } }
+            let assigned = parsedAssigned.isEmpty ? [primary] : (parsedAssigned.contains(primary) ? parsedAssigned : [primary] + parsedAssigned)
+
+            let resolvedSpans: [BucketWordSpan] = (dto.spans ?? []).compactMap { spanDto in
+                guard let phrase = spanDto.phrase?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !phrase.isEmpty,
+                      let bucket = parseBucket(spanDto.bucket)
+                else { return nil }
+                guard let r = rawText.range(of: phrase, options: .caseInsensitive) else { return nil }
+                let sIdx = rawText.distance(from: rawText.startIndex, to: r.lowerBound)
+                let eIdx = rawText.distance(from: rawText.startIndex, to: r.upperBound)
+                return BucketWordSpan(
+                    bucket: bucket,
+                    phrase: String(rawText[r]),
+                    startIndex: sIdx,
+                    endIndex: eIdx,
+                    reason: spanDto.reason ?? ""
+                )
+            }
+
             let elapsedMs = max(1, Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
             let validRefs = (dto.crossReferencedEntryIds ?? []).filter { candidateIds.contains($0) }
 
             return ClassificationOutcome(
-                bucket: bucket,
+                bucket: primary,
                 confidence: min(0.99, max(0.1, dto.confidence ?? 0.85)),
-                ritualScore: min(1, max(0, dto.ritualScore ?? 0.8)),
-                rewardScore: min(1, max(0, dto.rewardScore ?? 0.2)),
+                ritualScore: min(1, max(0, dto.ritualScore ?? 0)),
+                rewardScore: min(1, max(0, dto.rewardScore ?? 0)),
+                ideaScore: min(1, max(0, dto.ideaScore ?? 0)),
+                gratitudeScore: min(1, max(0, dto.gratitudeScore ?? 0)),
+                assignedBuckets: assigned,
+                bucketSpans: resolvedSpans,
                 matchedSignals: (dto.matchedSignals?.isEmpty == false) ? dto.matchedSignals! : ["semantic cross-reference judgment"],
                 reasoningSummary: (dto.reasoningSummary?.isEmpty == false)
                     ? dto.reasoningSummary!
@@ -425,8 +517,15 @@ public final class GeminiFreeTierClassifier: Sendable {
                     : (validRefs.isEmpty ? nil : "Cross-referenced \(validRefs.count) neighboring note(s).")
             )
         } catch {
-            return fallback.classify(rawText, pendingReason: error.localizedDescription)
+            return fallback.classify(rawText, promptSettings: promptSettings, pendingReason: error.localizedDescription)
         }
+    }
+
+    private func parseBucket(_ raw: String?) -> BucketType? {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !normalized.isEmpty
+        else { return nil }
+        return BucketType(rawValue: normalized)
     }
 
     public func synthesize(
@@ -516,15 +615,14 @@ public final class GeminiFreeTierClassifier: Sendable {
             for t in entry.tags { tagCounts[t, default: 0] += 1 }
         }
         let topTags = tagCounts.sorted(by: { $0.value > $1.value }).prefix(3).map(\.key)
-        let unsynced = entries.filter { !$0.syncedToNotebook }.count
         let readyRewards = rewards.filter { $0.status == .readyToClaim }.count
         let unpromotedRituals = entries.filter { $0.bucket == .dailyRitual && $0.promotedRitualId == nil }.count
 
         var actions: [String] = []
         if unpromotedRituals > 0 { actions.append("Promote \(unpromotedRituals) Daily Ritual capture(s) into tracked 1% habits.") }
         if readyRewards > 0 { actions.append("Claim \(readyRewards) unlocked Milestone Reward(s).") }
-        if unsynced > 0 { actions.append("Transcribe \(unsynced) unsynced note(s) via Physical Notebook Bridge.") }
-        if actions.isEmpty { actions.append("Run tonight's End-of-Day Ritual check-in.") }
+        if entries.count > 0 && actions.isEmpty { actions.append("Run tonight's End-of-Day Ritual check-in.") }
+        if actions.isEmpty { actions.append("Capture your next scattered thought to start tracking.") }
 
         let peakInsight = peakBlock.map {
             "Peak capture activity lands in \($0.label) (\($0.hoursLabel)), with \(ritualCount) Daily Ritual and \(rewardCount) Milestone Reward thoughts."
