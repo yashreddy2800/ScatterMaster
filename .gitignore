@@ -1,0 +1,26 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+keystore.properties
+captures/
+
+# SwiftPM / macOS
+ScatterMasterMac/.build/
+dist/
+*.dmg
+*.zip
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+.kotlin/
+*.log

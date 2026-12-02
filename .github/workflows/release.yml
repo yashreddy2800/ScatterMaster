@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: android
+          - os: macos-15
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java & Android SDK
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v3
+
+      - name: Build Android APK
+        if: matrix.platform == 'android'
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Build & Package macOS App
+        if: matrix.platform == 'macos'
+        run: |
+          cd ScatterMasterMac && swift test
+          cd .. && ./scripts/package_macos_app.sh
+
+      - name: Upload Android APK artifact
+        if: matrix.platform == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scattermaster-android
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload macOS Archive artifact
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scattermaster-macos
+          path: dist/ScatterMasterMac-*-macos.zip
+
+  publish-release:
+    needs: build-and-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true
