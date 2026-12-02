@@ -13,8 +13,8 @@ android {
         applicationId = "com.scattermaster.app"
         minSdk = 28
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.3.0"
+        versionCode = 4
+        versionName = "1.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -66,8 +66,12 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.kotlinx.serialization.json)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
     implementation(libs.okhttp)
     implementation(libs.mlkit.text.recognition)
+    implementation(libs.litertlm.android)
+    implementation(libs.mlkit.genai.prompt)
+    implementation(libs.commons.compress)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

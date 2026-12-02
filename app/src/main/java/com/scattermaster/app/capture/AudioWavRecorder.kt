@@ -47,9 +47,10 @@ class AudioWavRecorder(private val context: Context) {
     fun start(
         audioSource: Int,
         autoStopOnSilence: Boolean = false,
-        maxDurationMs: Long = 60_000L,
+        maxDurationMs: Long = 180_000L,
         onAutoStopped: ((File?) -> Unit)? = null,
         onAmplitude: ((Int, Float) -> Unit)? = null,
+        onPcmChunk: ((ByteArray, Int) -> Unit)? = null,
     ): File {
         if (recording) stop()
 
@@ -96,6 +97,9 @@ class AudioWavRecorder(private val context: Context) {
                             pcmBytes += n
                         }
                     }
+                }
+                if (recording && onPcmChunk != null) {
+                    onPcmChunk.invoke(buf.copyOfRange(0, n), n)
                 }
 
                 val (framePeak, frameRms) = measureFrame(buf, n)

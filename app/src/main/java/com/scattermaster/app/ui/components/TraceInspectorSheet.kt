@@ -2,6 +2,7 @@ package com.scattermaster.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,7 +54,9 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun TraceInspectorSheet(
     item: CaptureWithTrace,
-    hasGeminiKey: Boolean,
+    allCaptures: List<CaptureWithTrace> = emptyList(),
+    hasVerifiedAi: Boolean,
+    onInspectLinkedCapture: (CaptureWithTrace) -> Unit = {},
     onOverrideBucket: (BucketType) -> Unit,
     onReclassifyWithAi: () -> Unit,
     onPromoteToRitual: () -> Unit,
@@ -197,6 +200,57 @@ fun TraceInspectorSheet(
                     color = palette.ink,
                 )
 
+                if (!trace.crossReferenceSummary.isNullOrBlank() || trace.crossReferencedEntryIds.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val linkedItems = remember(trace.crossReferencedEntryIds, allCaptures) {
+                        val byId = allCaptures.associateBy { it.entry.id }
+                        trace.crossReferencedEntryIds.mapNotNull { byId[it] }
+                    }
+                    Surface(
+                        color = palette.inset.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Cross-referenced context (${trace.crossReferencedEntryIds.size} node${if (trace.crossReferencedEntryIds.size == 1) "" else "s"})",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.indigo,
+                            )
+                            trace.crossReferenceSummary?.let { summary ->
+                                Text(text = summary, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
+                            }
+                            linkedItems.forEach { linked ->
+                                Surface(
+                                    color = palette.canvas,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, palette.hairline),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onInspectLinkedCapture(linked) },
+                                ) {
+                                    Column(modifier = Modifier.padding(9.dp)) {
+                                        Text(
+                                            text = "${linked.entry.localDate} · ${linked.entry.bucket.displayName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.indigo,
+                                        )
+                                        Text(
+                                            text = linked.entry.rawText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.ink,
+                                            maxLines = 2,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (!trace.dateResolutionSummary.isNullOrBlank() || !trace.placementSummary.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Surface(
@@ -323,7 +377,7 @@ fun TraceInspectorSheet(
                     border = BorderStroke(1.dp, palette.indigo),
                 ) {
                     Text(
-                        text = if (hasGeminiKey) "Re-run Gemini AI" else "Re-run heuristic",
+                        text = if (hasVerifiedAi) "Re-run AI judgment" else "Re-run heuristic",
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.indigo,
                     )

@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">ScatterMaster</string>
     <string name="quick_tile_label">Quick Thought</string>
+    <string name="accessibility_bubble_description">Shows a movable floating ScatterMaster capture bubble across apps and on the lock screen when lit, without reading screen content.</string>
 </resources>

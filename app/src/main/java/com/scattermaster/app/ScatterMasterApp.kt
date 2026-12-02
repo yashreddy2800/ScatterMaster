@@ -36,7 +36,7 @@ class ScatterMasterApp : Application() {
         super.onCreate()
         settingsStore = AppSettingsStore(this)
         database = ScatterDatabase.getInstance(this)
-        repository = ScatterRepository(database.scatterDao(), settingsStore)
+        repository = ScatterRepository(database.scatterDao(), settingsStore, appContext = this)
         mediaIngestionHelper = MediaIngestionHelper(this)
         googleSync = GoogleOAuthDriveSync(this, settingsStore)
         createNotificationChannels()

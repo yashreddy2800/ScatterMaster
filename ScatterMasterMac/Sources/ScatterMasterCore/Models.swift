@@ -29,6 +29,8 @@ public enum BucketType: String, Codable, CaseIterable, Sendable {
 public enum CaptureSource: String, Codable, CaseIterable, Sendable {
     case voiceWake = "VOICE_WAKE"
     case earbud = "EARBUD"
+    case floatingBubble = "FLOATING_BUBBLE"
+    case assistantSwipe = "ASSISTANT_SWIPE"
     case gestureLeft = "GESTURE_LEFT"
     case gestureRight = "GESTURE_RIGHT"
     case quickTile = "QUICK_TILE"
@@ -42,6 +44,8 @@ public enum CaptureSource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .voiceWake: "Voice Wake"
         case .earbud: "Earbuds"
+        case .floatingBubble: "Floating Bubble"
+        case .assistantSwipe: "Assistant Swipe"
         case .gestureLeft: "Bottom-Left Pull"
         case .gestureRight: "Bottom-Right Pull"
         case .quickTile: "Quick Tile"
@@ -54,7 +58,7 @@ public enum CaptureSource: String, Codable, CaseIterable, Sendable {
     }
 
     public var isVoice: Bool {
-        self == .voiceWake || self == .earbud || self == .videoNote
+        self == .voiceWake || self == .earbud || self == .floatingBubble || self == .assistantSwipe || self == .videoNote
     }
 }
 
@@ -162,6 +166,41 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
     public var mentionedDateCue: String?
     public var dateResolutionSummary: String?
     public var placementSummary: String?
+    public var crossReferencedEntryIds: [String]
+    public var crossReferenceSummary: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, entryId, engine, modelVersion, initialBucket, finalBucket, confidence
+        case ritualScore, rewardScore, matchedSignals, reasoningSummary, latencyMs
+        case classifiedAtEpochMs, wasManuallyOverridden, overrideReason, overriddenAtEpochMs
+        case mentionedDateCue, dateResolutionSummary, placementSummary
+        case crossReferencedEntryIds, crossReferenceSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        entryId = try c.decode(String.self, forKey: .entryId)
+        engine = try c.decode(String.self, forKey: .engine)
+        modelVersion = try c.decode(String.self, forKey: .modelVersion)
+        initialBucket = try c.decode(BucketType.self, forKey: .initialBucket)
+        finalBucket = try c.decode(BucketType.self, forKey: .finalBucket)
+        confidence = try c.decode(Float.self, forKey: .confidence)
+        ritualScore = try c.decode(Float.self, forKey: .ritualScore)
+        rewardScore = try c.decode(Float.self, forKey: .rewardScore)
+        matchedSignals = try c.decodeIfPresent([String].self, forKey: .matchedSignals) ?? []
+        reasoningSummary = try c.decode(String.self, forKey: .reasoningSummary)
+        latencyMs = try c.decode(Int64.self, forKey: .latencyMs)
+        classifiedAtEpochMs = try c.decode(Int64.self, forKey: .classifiedAtEpochMs)
+        wasManuallyOverridden = try c.decodeIfPresent(Bool.self, forKey: .wasManuallyOverridden) ?? false
+        overrideReason = try c.decodeIfPresent(String.self, forKey: .overrideReason)
+        overriddenAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .overriddenAtEpochMs)
+        mentionedDateCue = try c.decodeIfPresent(String.self, forKey: .mentionedDateCue)
+        dateResolutionSummary = try c.decodeIfPresent(String.self, forKey: .dateResolutionSummary)
+        placementSummary = try c.decodeIfPresent(String.self, forKey: .placementSummary)
+        crossReferencedEntryIds = try c.decodeIfPresent([String].self, forKey: .crossReferencedEntryIds) ?? []
+        crossReferenceSummary = try c.decodeIfPresent(String.self, forKey: .crossReferenceSummary)
+    }
 
     public init(
         id: String,
@@ -182,7 +221,9 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         overriddenAtEpochMs: Int64? = nil,
         mentionedDateCue: String? = nil,
         dateResolutionSummary: String? = nil,
-        placementSummary: String? = nil
+        placementSummary: String? = nil,
+        crossReferencedEntryIds: [String] = [],
+        crossReferenceSummary: String? = nil
     ) {
         self.id = id
         self.entryId = entryId
@@ -203,6 +244,8 @@ public struct ClassificationTrace: Codable, Identifiable, Equatable, Sendable {
         self.mentionedDateCue = mentionedDateCue
         self.dateResolutionSummary = dateResolutionSummary
         self.placementSummary = placementSummary
+        self.crossReferencedEntryIds = crossReferencedEntryIds
+        self.crossReferenceSummary = crossReferenceSummary
     }
 }
 

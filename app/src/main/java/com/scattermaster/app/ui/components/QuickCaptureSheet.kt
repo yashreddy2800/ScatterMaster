@@ -50,6 +50,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -124,9 +126,16 @@ fun QuickCaptureSheet(
     }
     val effectiveBucket = manualBucket ?: preview?.bucket ?: BucketType.DAILY_RITUAL
     val clockLabel = remember { LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) }
+    val focusRequester = remember { FocusRequester() }
+    val showEmbeddedVoiceBar = startVoiceImmediately || initialSource != CaptureSource.MANUAL
 
-    val hasCloudKey = appSettings.geminiApiKey.isNotBlank() ||
-        (appSettings.openAiSttApiKey.isNotBlank() && appSettings.openAiSttBaseUrl.isNotBlank())
+    LaunchedEffect(showEmbeddedVoiceBar) {
+        if (!showEmbeddedVoiceBar) {
+            focusRequester.requestFocus()
+        }
+    }
+
+    val hasCloudKey = appSettings.transcriptionApiKey.isNotBlank()
 
     Surface(
         modifier = modifier
@@ -177,99 +186,109 @@ fun QuickCaptureSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            if (showEmbeddedVoiceBar) {
+                Spacer(modifier = Modifier.height(10.dp))
 
-            // Cloud-First Voice & Earbud capture bar
-            Surface(
-                color = if (dictationState.isListening) palette.ritualTint else palette.canvas,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (dictationState.isListening) palette.ritualTeal else palette.hairline,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            if (!hasMicPermission) {
-                                onRequestMicPermission()
-                            } else if (dictationState.isListening) {
-                                dictationHelper.stopAndTranscribe()
-                            } else if (!dictationState.isTranscribing) {
-                                dictationHelper.startDictation(appSettings)
-                            }
-                        }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                // Cloud or Local Sherpa-ONNX Voice capture bar (hidden inside normal manual notepad so DictateKeyboard owns mic input cleanly)
+                Surface(
+                    color = if (dictationState.isListening) palette.ritualTint else palette.canvas,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (dictationState.isListening) palette.ritualTeal else palette.hairline,
+                    ),
                 ) {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (!hasMicPermission) {
+                                    onRequestMicPermission()
+                                } else if (dictationState.isListening) {
+                                    dictationHelper.stopAndTranscribe()
+                                } else if (!dictationState.isTranscribing) {
+                                    dictationHelper.startDictation(appSettings)
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (dictationState.isListening) palette.ritualTeal else palette.indigo,
-                                ),
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            if (dictationState.isTranscribing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = palette.sheet,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = when {
-                                        dictationState.isListening -> Icons.Rounded.Stop
-                                        dictationState.isExternalHeadset -> Icons.Rounded.BluetoothAudio
-                                        else -> Icons.Rounded.Mic
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (dictationState.isListening) palette.ritualTeal else palette.indigo,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (dictationState.isTranscribing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = palette.sheet,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = when {
+                                            dictationState.isListening -> Icons.Rounded.Stop
+                                            dictationState.isExternalHeadset -> Icons.Rounded.BluetoothAudio
+                                            else -> Icons.Rounded.Mic
+                                        },
+                                        contentDescription = "Toggle voice capture",
+                                        tint = palette.sheet,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            Column {
+                                Text(
+                                    text = when {
+                                        !hasMicPermission -> "Enable microphone to record thoughts"
+                                        dictationState.isTranscribing -> "Transcribing saved WAV..."
+                                        dictationState.isListening -> "Recording raw WAV via ${dictationState.activeDeviceName}"
+                                        else -> "Tap to speak via ${dictationState.activeDeviceName}"
                                     },
-                                    contentDescription = "Toggle voice capture",
-                                    tint = palette.sheet,
-                                    modifier = Modifier.size(18.dp),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.ink,
+                                )
+                                val sub = when {
+                                    dictationState.partialText.isNotBlank() -> dictationState.partialText
+                                    dictationState.errorMessage != null -> dictationState.errorMessage!!
+                                    appSettings.transcriptionVerified ->
+                                        "${appSettings.transcriptionDetectedProvider.displayName} · ${appSettings.transcriptionDetectedModel}"
+                                    hasCloudKey -> "Cloud STT key configured"
+                                    else -> "Configure Local Model or Cloud STT key in Setup"
+                                }
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (dictationState.errorMessage != null) palette.crimsonNote else palette.graphite,
                                 )
                             }
                         }
-                        Column {
-                            Text(
-                                text = when {
-                                    !hasMicPermission -> "Enable microphone to record thoughts"
-                                    dictationState.isTranscribing -> "Transcribing saved WAV via cloud..."
-                                    dictationState.isListening -> "Recording raw WAV via ${dictationState.activeDeviceName}"
-                                    else -> "Tap to speak via ${dictationState.activeDeviceName}"
-                                },
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = palette.ink,
-                            )
-                            val sub = when {
-                                dictationState.partialText.isNotBlank() -> dictationState.partialText
-                                dictationState.errorMessage != null -> dictationState.errorMessage!!
-                                hasCloudKey && appSettings.cloudTranscriptionPrimary ->
-                                    "Cloud STT primary (${appSettings.geminiSttModel}) · pauses music & saves WAV"
-                                else -> "Native SpeechRecognizer fallback active · add Gemini key for cloud WAV capture"
-                            }
-                            Text(
-                                text = sub,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (dictationState.errorMessage != null) palette.crimsonNote else palette.graphite,
+                        if (dictationState.isListening) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                tint = palette.ritualTeal,
                             )
                         }
-                    }
-                    if (dictationState.isListening) {
-                        Icon(
-                            imageVector = Icons.Rounded.GraphicEq,
-                            contentDescription = null,
-                            tint = palette.ritualTeal,
-                        )
                     }
                 }
+            } else {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Focused for typing or DictateKeyboard floating voice button.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.graphite,
+                )
             }
 
             if (savedAudioFilePath != null) {
@@ -304,7 +323,8 @@ fun QuickCaptureSheet(
                     cursorBrush = SolidColor(palette.indigo),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(104.dp),
+                        .height(104.dp)
+                        .focusRequester(focusRequester),
                 )
             }
 

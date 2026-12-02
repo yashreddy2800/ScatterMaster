@@ -1,19 +1,19 @@
 package com.scattermaster.app.ai
 
+import android.content.Context
+import com.scattermaster.app.data.model.AiEngineMode
 import com.scattermaster.app.data.model.AiSynthesisReport
 import com.scattermaster.app.data.model.BucketType
 import com.scattermaster.app.data.model.CaptureEntry
 import com.scattermaster.app.data.model.DailyRitual
+import com.scattermaster.app.data.model.DetectedApiProvider
 import com.scattermaster.app.data.model.MilestoneReward
+import com.scattermaster.app.data.model.RewardStatus
+import com.scattermaster.app.data.prefs.AppSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class ClassificationOutcome(
@@ -27,6 +27,8 @@ data class ClassificationOutcome(
     val modelVersion: String,
     val suggestedTags: List<String>,
     val latencyMs: Long,
+    val crossReferencedEntryIds: List<String> = emptyList(),
+    val crossReferenceSummary: String? = null,
 )
 
 private data class SignalRule(
@@ -71,7 +73,7 @@ class OnDeviceHeuristicClassifier {
         "streak" to "streak",
     )
 
-    fun classify(rawText: String): ClassificationOutcome {
+    fun classify(rawText: String, pendingAiReason: String? = null): ClassificationOutcome {
         val startNs = System.nanoTime()
         val normalized = rawText.trim().lowercase()
 
@@ -99,12 +101,7 @@ class OnDeviceHeuristicClassifier {
         val ritualScore = (ritualRaw / total).coerceIn(0.05f, 0.95f)
         val rewardScore = (rewardRaw / total).coerceIn(0.05f, 0.95f)
 
-        val bucket = if (rewardRaw > ritualRaw) {
-            BucketType.MILESTONE_REWARD
-        } else {
-            BucketType.DAILY_RITUAL
-        }
-
+        val bucket = if (rewardRaw > ritualRaw) BucketType.MILESTONE_REWARD else BucketType.DAILY_RITUAL
         val margin = abs(ritualScore - rewardScore)
         val confidence = (0.54f + margin * 0.48f).coerceIn(0.52f, 0.96f)
 
@@ -137,6 +134,11 @@ class OnDeviceHeuristicClassifier {
             .take(3)
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        val engineLabel = if (pendingAiReason.isNullOrBlank()) {
+            "On-Device Scatterfocus Heuristic"
+        } else {
+            "Pending AI Judgment ($pendingAiReason)"
+        }
 
         return ClassificationOutcome(
             bucket = bucket,
@@ -145,68 +147,41 @@ class OnDeviceHeuristicClassifier {
             rewardScore = rewardScore,
             matchedSignals = matchedSignals,
             reasoningSummary = reasoning,
-            engine = "On-Device Scatterfocus Heuristic",
-            modelVersion = "rules-v1.2",
+            engine = engineLabel,
+            modelVersion = "heuristic-fallback",
             suggestedTags = tags,
             latencyMs = elapsedMs,
         )
     }
 }
 
-class GeminiFreeTierClassifier(
+/**
+ * Multi-node cross-referencing AI classifier supporting:
+ * 1. Separate Cloud AI Engine API key (Groq, Gemini, OpenAI, OpenRouter) + user-selected model, OR
+ * 2. Optional On-Device Local LLM (System Gemini Nano / LiteRT-LM),
+ * falling back cleanly to `Pending AI Judgment` heuristic when offline/unconfigured.
+ */
+class ScatterAiClassifier(
+    private val cloudAiClient: CloudAiClient = CloudAiClient(),
     private val heuristicFallback: OnDeviceHeuristicClassifier = OnDeviceHeuristicClassifier(),
 ) {
     private val json = Json { ignoreUnknownKeys = true }
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
 
     @Serializable
-    private data class GeminiRequest(
-        val contents: List<GeminiContent>,
-        val generationConfig: GeminiGenerationConfig,
-    )
-
-    @Serializable
-    private data class GeminiContent(
-        val parts: List<GeminiPart>,
-    )
-
-    @Serializable
-    private data class GeminiPart(
-        val text: String,
-    )
-
-    @Serializable
-    private data class GeminiGenerationConfig(
-        val temperature: Double = 0.15,
-        val responseMimeType: String = "application/json",
-    )
-
-    @Serializable
-    private data class GeminiResponse(
-        val candidates: List<GeminiCandidate> = emptyList(),
-    )
-
-    @Serializable
-    private data class GeminiCandidate(
-        val content: GeminiContent? = null,
-    )
-
-    @Serializable
-    private data class GeminiClassificationJson(
+    private data class AiClassificationJson(
         val bucket: String = "DAILY_RITUAL",
-        val confidence: Float = 0.8f,
+        val confidence: Float = 0.85f,
         val ritualScore: Float = 0.8f,
         val rewardScore: Float = 0.2f,
         val matchedSignals: List<String> = emptyList(),
         val reasoningSummary: String = "",
+        val crossReferencedEntryIds: List<String> = emptyList(),
+        val crossReferenceSummary: String = "",
         val tags: List<String> = emptyList(),
     )
 
     @Serializable
-    private data class GeminiSynthesisJson(
+    private data class AiSynthesisJson(
         val headline: String = "",
         val keyThemes: List<String> = emptyList(),
         val timePatternInsight: String = "",
@@ -215,78 +190,114 @@ class GeminiFreeTierClassifier(
 
     suspend fun classify(
         rawText: String,
-        apiKey: String,
-        model: String,
+        crossContext: CrossReferenceContext,
+        settings: AppSettings,
+        appContext: Context? = null,
     ): ClassificationOutcome = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
-            return@withContext heuristicFallback.classify(rawText)
-        }
         val startNs = System.nanoTime()
-        val prompt = """
-            You classify personal scatterfocus thoughts into one of two buckets:
-            1) DAILY_RITUAL: 1% daily habits, micro-routines, attention boundaries, or daily reflection practices.
-            2) MILESTONE_REWARD: treats, purchases, restorative breaks, or celebrations earned after completing a milestone or streak.
+        val systemPrompt = """
+            You are ScatterMaster's cross-referencing judgment engine. Classify a captured thought into EXACTLY one bucket:
+            - "DAILY_RITUAL": a recurring 1% habit, practice, routine cue, or attention boundary to cultivate repeatedly.
+            - "MILESTONE_REWARD": a milestone-gated treat, celebration, purchase, milestone marker, or earned rest.
+
+            IMPORTANT: Do NOT judge the note in isolation. Cross-reference the timeline notes (previous notes, forward/adjacent notes, topically matching notes), existing Daily Rituals, and existing Milestone Rewards provided below to detect whether this thought continues an existing ritual, extends a milestone thread, or celebrates completing a streak.
 
             Return strict JSON with keys:
             - "bucket": "DAILY_RITUAL" or "MILESTONE_REWARD"
             - "confidence": number 0.0..1.0
             - "ritualScore": number 0.0..1.0
             - "rewardScore": number 0.0..1.0
-            - "matchedSignals": array of 2-4 short exact phrases or cues from the thought explaining why
-            - "reasoningSummary": 1-2 clear sentences explaining the classification trace without jargon
-            - "tags": up to 3 short lowercase topic tags
-
-            Thought: "${rawText.replace("\"", "'")}"
+            - "matchedSignals": array of 2-4 concise signal cues from the thought
+            - "reasoningSummary": 1-2 sentences explaining WHY it belongs in that bucket
+            - "crossReferencedEntryIds": array of exact entry IDs from the provided timeline notes that influenced or relate to your judgment (empty array if none apply)
+            - "crossReferenceSummary": 1 sentence explaining how neighboring notes, rituals, or milestones informed this classification
+            - "tags": up to 3 short lowercase tags
         """.trimIndent()
 
-        val result = runCatching {
-            val payload = json.encodeToString(
-                GeminiRequest(
-                    contents = listOf(GeminiContent(parts = listOf(GeminiPart(prompt)))),
-                    generationConfig = GeminiGenerationConfig(),
-                ),
-            )
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/${model.removePrefix("models/")}:generateContent")
-                .addHeader("x-goog-api-key", apiKey)
-                .post(payload.toRequestBody("application/json".toMediaType()))
-                .build()
+        val userPrompt = """
+            Target Thought:
+            "${rawText.replace("\"", "'")}"
 
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("Gemini HTTP ${response.code}")
-                val body = response.body.string()
-                val parsed = json.decodeFromString<GeminiResponse>(body)
-                val textPayload = parsed.candidates.firstOrNull()?.content?.parts?.firstOrNull()?.text
-                    ?: error("Empty Gemini response")
-                json.decodeFromString<GeminiClassificationJson>(textPayload)
+            ${crossContext.promptContextBlock}
+        """.trimIndent()
+
+        val validCandidateIds = crossContext.referencedCandidates.map { it.id }.toSet()
+
+        val attempt: Result<Pair<AiClassificationJson, Pair<String, String>>> = when (settings.aiEngineMode) {
+            AiEngineMode.CLOUD_API -> {
+                val cleanKey = settings.aiApiKey.ifBlank { settings.geminiApiKey }.trim()
+                if (cleanKey.isBlank()) {
+                    return@withContext heuristicFallback.classify(rawText, "No AI Key Configured")
+                }
+                val provider = if (settings.aiDetectedProvider != DetectedApiProvider.UNKNOWN) {
+                    settings.aiDetectedProvider
+                } else {
+                    DetectedApiProvider.detectForAi(cleanKey)
+                }
+                val model = settings.aiSelectedModel.ifBlank { settings.geminiModel }
+                runCatching {
+                    val rawJson = cloudAiClient.completeJson(
+                        apiKey = cleanKey,
+                        provider = provider,
+                        model = model,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                    )
+                    val dto = json.decodeFromString<AiClassificationJson>(rawJson)
+                    dto to ("${provider.displayName} Cross-Ref AI" to model)
+                }
+            }
+            AiEngineMode.LOCAL_LLM -> {
+                if (appContext == null) {
+                    return@withContext heuristicFallback.classify(rawText, "Local LLM Context Unavailable")
+                }
+                runCatching {
+                    val (rawJson, usedLocalModel) = LocalLlmEngine.completeClassificationJson(
+                        context = appContext,
+                        preference = settings.localLlmPreference,
+                        modelId = settings.selectedLocalLlmModelId,
+                        systemPrompt = systemPrompt,
+                        userPrompt = userPrompt,
+                    )
+                    val dto = json.decodeFromString<AiClassificationJson>(rawJson)
+                    dto to ("On-Device Local LLM" to usedLocalModel)
+                }
             }
         }
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-        result.fold(
-            onSuccess = { dto ->
+        attempt.fold(
+            onSuccess = { (dto, enginePair) ->
+                val (engineName, modelName) = enginePair
                 val bucket = if (dto.bucket.equals("MILESTONE_REWARD", ignoreCase = true)) {
                     BucketType.MILESTONE_REWARD
                 } else {
                     BucketType.DAILY_RITUAL
                 }
+                val verifiedIds = dto.crossReferencedEntryIds.filter { it in validCandidateIds }.distinct()
                 ClassificationOutcome(
                     bucket = bucket,
-                    confidence = dto.confidence.coerceIn(0.05f, 0.99f),
+                    confidence = dto.confidence.coerceIn(0.1f, 0.99f),
                     ritualScore = dto.ritualScore.coerceIn(0f, 1f),
                     rewardScore = dto.rewardScore.coerceIn(0f, 1f),
-                    matchedSignals = dto.matchedSignals.ifEmpty { listOf("gemini semantic intent") },
+                    matchedSignals = dto.matchedSignals.ifEmpty { listOf("semantic cross-reference judgment") },
                     reasoningSummary = dto.reasoningSummary.ifBlank {
-                        "Classified by $model based on semantic habit vs. reward intent."
+                        "Classified as ${bucket.displayName} by $modelName with cross-note context."
                     },
-                    engine = "Gemini 3 Cloud",
-                    modelVersion = model,
+                    engine = engineName,
+                    modelVersion = modelName,
                     suggestedTags = dto.tags.map { it.lowercase() }.take(3),
                     latencyMs = elapsedMs,
+                    crossReferencedEntryIds = verifiedIds,
+                    crossReferenceSummary = dto.crossReferenceSummary.takeIf { it.isNotBlank() }
+                        ?: if (verifiedIds.isNotEmpty()) "Cross-referenced ${verifiedIds.size} neighboring note(s)." else null,
                 )
             },
-            onFailure = {
-                heuristicFallback.classify(rawText)
+            onFailure = { err ->
+                heuristicFallback.classify(
+                    rawText,
+                    pendingAiReason = err.message?.take(42) ?: "Offline Fallback",
+                )
             },
         )
     }
@@ -295,64 +306,72 @@ class GeminiFreeTierClassifier(
         entries: List<CaptureEntry>,
         rituals: List<DailyRitual>,
         rewards: List<MilestoneReward>,
-        apiKey: String,
-        model: String,
+        settings: AppSettings,
+        appContext: Context? = null,
     ): AiSynthesisReport = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank() || entries.isEmpty()) {
+        if (entries.isEmpty()) {
             return@withContext localSynthesis(entries, rituals, rewards)
         }
-        val digest = entries.take(25).joinToString("\n") { entry ->
+        val digest = entries.take(30).joinToString("\n") { entry ->
             "- [${entry.localDate} ${"%02d".format(entry.hourOfDay)}:00 ${entry.timeBlock.label}] (${entry.bucket.displayName}, ${entry.source.displayName}): ${entry.rawText}"
         }
-        val prompt = """
+        val sysPrompt = "You analyze personal habits, milestone rewards, and timeline patterns. Return valid JSON only."
+        val userPrompt = """
             Analyze these scatterfocus captures, daily rituals (${rituals.size}), and milestone rewards (${rewards.size}).
             Return strict JSON with:
             - "headline": crisp 1-sentence synthesis of what the user's wandering mind is gravitating toward
             - "keyThemes": 2-4 concise theme phrases
             - "timePatternInsight": 1 sentence about when insights occur and what kinds of thoughts emerge then
-            - "suggestedActions": 2-3 concrete next steps (e.g. promote a recurring thought to a Daily Ritual, tie a reward to a milestone, or reconcile notebook pages)
+            - "suggestedActions": 2-3 concrete next steps (promote recurring thought, link reward, reconcile notebook)
 
             Entries:
             $digest
         """.trimIndent()
 
-        val result = runCatching {
-            val payload = json.encodeToString(
-                GeminiRequest(
-                    contents = listOf(GeminiContent(parts = listOf(GeminiPart(prompt)))),
-                    generationConfig = GeminiGenerationConfig(temperature = 0.25),
-                ),
-            )
-            val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/${model.removePrefix("models/")}:generateContent")
-                .addHeader("x-goog-api-key", apiKey)
-                .post(payload.toRequestBody("application/json".toMediaType()))
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) error("Gemini HTTP ${response.code}")
-                val body = response.body.string()
-                val parsed = json.decodeFromString<GeminiResponse>(body)
-                val textPayload = parsed.candidates.firstOrNull()?.content?.parts?.firstOrNull()?.text
-                    ?: error("Empty Gemini response")
-                json.decodeFromString<GeminiSynthesisJson>(textPayload)
+        val result: Result<Pair<AiSynthesisJson, String>> = when (settings.aiEngineMode) {
+            AiEngineMode.CLOUD_API -> {
+                val key = settings.aiApiKey.ifBlank { settings.geminiApiKey }.trim()
+                if (key.isBlank()) {
+                    return@withContext localSynthesis(entries, rituals, rewards)
+                }
+                val provider = if (settings.aiDetectedProvider != DetectedApiProvider.UNKNOWN) {
+                    settings.aiDetectedProvider
+                } else {
+                    DetectedApiProvider.detectForAi(key)
+                }
+                val model = settings.aiSelectedModel.ifBlank { settings.geminiModel }
+                runCatching {
+                    val raw = cloudAiClient.completeJson(key, provider, model, sysPrompt, userPrompt)
+                    json.decodeFromString<AiSynthesisJson>(raw) to "${provider.displayName} ($model)"
+                }
+            }
+            AiEngineMode.LOCAL_LLM -> {
+                if (appContext == null) return@withContext localSynthesis(entries, rituals, rewards)
+                runCatching {
+                    val (raw, used) = LocalLlmEngine.completeClassificationJson(
+                        context = appContext,
+                        preference = settings.localLlmPreference,
+                        modelId = settings.selectedLocalLlmModelId,
+                        systemPrompt = sysPrompt,
+                        userPrompt = userPrompt,
+                    )
+                    json.decodeFromString<AiSynthesisJson>(raw) to "Local LLM ($used)"
+                }
             }
         }
 
         result.fold(
-            onSuccess = { dto ->
+            onSuccess = { (dto, engineLabel) ->
                 AiSynthesisReport(
                     generatedAtEpochMs = System.currentTimeMillis(),
-                    engine = "Gemini 3 Cloud ($model)",
+                    engine = engineLabel,
                     headline = dto.headline.ifBlank { "Your captures balance steady micro-habits with concrete milestone rewards." },
                     keyThemes = dto.keyThemes.ifEmpty { listOf("Daily grounding", "Earned rest") },
                     timePatternInsight = dto.timePatternInsight.ifBlank { "Most notes cluster around transition blocks." },
                     suggestedActions = dto.suggestedActions.ifEmpty { listOf("Reconcile unsynced notes into your paper notebook.") },
                 )
             },
-            onFailure = {
-                localSynthesis(entries, rituals, rewards)
-            },
+            onFailure = { localSynthesis(entries, rituals, rewards) },
         )
     }
 
@@ -365,11 +384,11 @@ class GeminiFreeTierClassifier(
         if (entries.isEmpty()) {
             return AiSynthesisReport(
                 generatedAtEpochMs = now,
-                engine = "On-Device Synthesis",
-                headline = "Capture your first wandering thought by voice or corner pull to begin surfacing patterns.",
-                keyThemes = listOf("Fresh slate"),
-                timePatternInsight = "Timestamps will reveal your peak scatterfocus window once a few notes arrive.",
-                suggestedActions = listOf("Pull from either bottom corner or enable \"Hey Notepad\" voice wake."),
+                engine = "On-Device Summary",
+                headline = "No thoughts captured yet. Say \"Hey Notepad\" or tap the floating bubble to record your first thought.",
+                keyThemes = listOf("Ready for capture"),
+                timePatternInsight = "Your time-of-day clarity curve will populate automatically as real captures arrive.",
+                suggestedActions = listOf("Configure Transcription & AI keys in Setup, then capture your first real note."),
             )
         }
 
@@ -379,24 +398,16 @@ class GeminiFreeTierClassifier(
         val unsyncedCount = entries.count { !it.syncedToNotebook }
         val topTags = entries.flatMap { it.tags }.groupingBy { it }.eachCount()
             .entries.sortedByDescending { it.value }.take(3).map { it.key }
-            .ifEmpty { listOf("intentional walks", "habit cues", "earned rewards") }
+            .ifEmpty { listOf("daily clarity", "rituals", "rewards") }
 
         val unpromotedRituals = entries.count { it.bucket == BucketType.DAILY_RITUAL && it.promotedRitualId == null }
-        val readyRewards = rewards.count { it.status == com.scattermaster.app.data.model.RewardStatus.READY_TO_CLAIM }
+        val readyRewards = rewards.count { it.status == RewardStatus.READY_TO_CLAIM }
 
         val actions = buildList {
-            if (unpromotedRituals > 0) {
-                add("Promote $unpromotedRituals Daily Ritual capture(s) into tracked 1% habits.")
-            }
-            if (readyRewards > 0) {
-                add("Claim $readyRewards unlocked Milestone Reward(s) to reinforce your streak.")
-            }
-            if (unsyncedCount > 0) {
-                add("Transcribe $unsyncedCount pending capture(s) into your physical notebook via Notebook Bridge.")
-            }
-            if (isEmpty()) {
-                add("Run tonight's 30-second End-of-Day Ritual check-in to keep streaks current.")
-            }
+            if (unpromotedRituals > 0) add("Promote $unpromotedRituals Daily Ritual capture(s) into tracked 1% habits.")
+            if (readyRewards > 0) add("Claim $readyRewards unlocked Milestone Reward(s) to reinforce your streak.")
+            if (unsyncedCount > 0) add("Transcribe $unsyncedCount pending capture(s) into your physical notebook via Notebook Bridge.")
+            if (isEmpty()) add("Run tonight's 30-second End-of-Day Ritual check-in to keep streaks current.")
         }
 
         val peakText = if (peakBlock != null) {

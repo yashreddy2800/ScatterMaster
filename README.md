@@ -1,98 +1,49 @@
 # ScatterMaster
 
-**ScatterMaster** is a low-friction personal capture, habit, and reflection system for **Android** and **macOS** built to support **scatterfocus** (intentional mind wandering) without breaking flow or feeding digital distractions.
+**ScatterMaster** is a low-friction personal capture, habit, and reflection system for **Android** and **macOS** built around **scatterfocus** (intentional mind wandering) without interrupting flow.
 
-It captures fleeting thoughts hands-free or with a corner pull, saves raw voice audio, transcribes via cloud-first AI (with offline fallback), sorts entries transparently into **Daily Rituals** (1% daily practices) and **Milestone Rewards** (earned treats unlocked by milestones), bridges notes to a physical paper notebook, and keeps Android and macOS synchronized directly through your Google account.
+On **Android**, it gives you a system-wide **Floating Capture Bubble** (including over the lock screen when lit), **Digital Assistant corner swipe**, and screen-on **`"Hey Notepad"`** voice trigger with on-demand **Local Sherpa-ONNX** or **Cloud (Groq-recommended)** live transcription and a **5-second editable review**. Every saved thought is evaluated by a separate **AI Classification & Cross-Referencing Engine** that inspects surrounding notes, Daily Rituals, and Milestone Rewards.
+
+On **macOS**, **ScatterMasterMac** provides a quiet 3-pane workspace purely for **reviewing synced thoughts**, tracking **Daily Rituals & Milestone Rewards**, reconciling into your physical notebook, and running AI introspection.
 
 ---
 
 ## Core Capabilities
 
 ### Android App (`app/`)
-- **Hands-Free Voice & Earbud Capture**: Configurable wake-phrase listener (`"Hey Notepad"`), earbud media-button trigger, automatic music pause/resume (`AudioFocusRequest` + media key handling), far-field `VOICE_RECOGNITION` / Bluetooth SCO & BLE headset routing, and persistent 16 kHz mono PCM16 `.wav` audio recording with playback.
-- **Cloud-First Transcription & Gemini 3 AI**: Prioritizes API-key-backed cloud transcription (`gemini-3.5-transcribe` / `gemini-3.5-flash` or optional OpenAI-compatible Whisper/Groq endpoints), retaining Android's native `SpeechRecognizer` as offline fallback.
-- **Corner-Pull Pop-Up Notepad**: Pull diagonally inward from the bottom-left or bottom-right corner—inside the app, system-wide via optional overlay, over the lock screen (`setShowWhenLocked`), from Quick Settings, or via Android Assist gesture.
-- **Explainable Two-Bucket Classification**: Every thought is sorted into **Daily Ritual** or **Milestone Reward** with an inspectable `ClassificationTrace` (engine, confidence, score bar, matched signals, reasoning summary, and audited manual overrides).
-- **Daily Rituals & End-of-Day Check-In**: Track 1% daily habits, streaks, and run a 30-second evening review (`Followed` / `Partial` / `Missed`) that automatically advances linked milestone rewards.
-- **Multimedia & External Text Ingestion**: Upload photos of physical notebook pages, videos, or pasted external/AI-extracted text. Gemini 3 analyzes uploaded media first (with offline ML Kit OCR fallback), and `DateAndPlacementResolver` anchors entries to any dates mentioned and links related existing thoughts.
-- **Time Rhythm & Physical Notebook Bridge**: 24-hour capture distribution chart, notebook page reconciliation (`p. 20`), and one-tap export in Plain Text Digest (`.txt`), Structured Markdown (`.md`), and Full JSON (`.json`).
+- **Movable Floating Bubble (`ScatterAccessibilityService`)**: Works across home screen, third-party apps, and the lit lock screen (`TYPE_ACCESSIBILITY_OVERLAY`, zero idle mic battery drain).
+- **Digital Assistant Swipe & Screen-On `"Hey Notepad"`**: Supports Android Default Digital Assistant (`ROLE_ASSISTANT`) bottom-corner swipe, optional bottom-edge strips, and screen-on `"Hey Notepad"` listening that automatically pauses when locked.
+- **No Premature Cutoff + 5-Second Review**: Automatically pauses music (`MusicFocusController`), streams live transcript, and stops recording **only** when you tap **Stop & Review** or say **`"Stop Notepad"`**. After stopping, a 5-second editable review (DictateKeyboard-compatible) pauses if you edit, then triggers AI classification and saves transcript + `.wav`.
+- **DictateKeyboard-Clean In-App Typing**: Inside the app, Quick Notepad auto-focuses cleanly with no competing internal mic bar so you can use DictateKeyboard's floating voice button effortlessly.
+- **Engine 1 — Speech Transcription (`"Hey Notepad"` & Bubble)**:
+  - **Cloud Transcription Mode**: Single pasted key (`gsk_...` Groq recommended, Gemini, OpenAI) auto-detected and verified with a genuine 16 kHz `.wav` audio probe; displays provider/model **only after audio verification succeeds** (otherwise `Not detected`).
+  - **Local On-Device Catalog (`Sherpa-ONNX` 1.13.3 + `ONNX Runtime`)**: Zero pre-bundled weights. Browse 27 curated models (Kroko Streaming, Streaming Zipformer/Paraformer, Moonshine, Parakeet TDT 0.6B/110M, Canary, SenseVoice, Dolphin, Whisper INT8) plus live refresh from `k2-fsa/sherpa-onnx` Releases (`asr-models`). Every card displays Name & Engine, Speed Rating, Accuracy Rating, `True Streaming: Yes/No`, Size, `Multilingual: Yes/No`, and Quantization / Install status.
+- **Engine 2 — Separate AI Classification & Cross-Referencing Engine**:
+  - **Cloud AI Mode (Recommended)**: Separate API key (Groq, Gemini, OpenAI, OpenRouter) with `/models` live model selector and verification check. Cross-references adjacent previous/forward timeline notes, topically matching notes, Daily Rituals, and Milestone Rewards (`ClassificationTrace.crossReferencedEntryIds`).
+  - **Optional On-Demand Local LLM**: Supports System **Gemini Nano** (ML Kit GenAI / AICore) and on-demand `.litertlm` downloads (**LiteRT-LM**), loading only during classification and unloading immediately afterwards with explicit RAM/battery guidance.
+- **Guided First-Launch Onboarding Wizard**: Walks sequentially through Mic/Notifications/Bluetooth, Accessibility Bubble, Display Over Apps & Unrestricted Battery, Digital Assistant role, and both Engines.
 
 ### macOS Companion App (`ScatterMasterMac/`)
-- **Native SwiftUI Desktop Workbench**: 3-pane desktop layout (`Thought Stream`, `Ingest & OCR`, `Daily Rituals`, `Milestone Rewards`, `Rhythm & Bridge`) plus a **Menu Bar Quick Capture** popover.
-- **Drag-and-Drop Multimedia Ingestion**: Drop notebook photos or videos, or paste images/text (`⌘V`) for Gemini 3 primary analysis with Apple Vision (`VNRecognizeTextRequest`) offline OCR fallback and date-aware placement.
-- **Direct Google Account Sync**: OAuth 2.0 PKCE loopback (`127.0.0.1`) sync via Google Drive's hidden `appDataFolder` (`scattermaster_sync_v1.json`) with deterministic Last-Write-Wins + tombstone merging.
-- **Light, Dark, & System Themes**: Dedicated theme switcher on both Android and macOS.
+- **Review & Reflection Workbench (No Voice Capture Engine on Mac)**: Native SwiftUI 3-pane layout (`Thought Stream`, `Ingest & OCR`, `Daily Rituals`, `Milestone Rewards`, `Rhythm & Bridge`) dedicated to reviewing synced mobile thoughts, managing habits & rewards, OCR/media ingestion, and AI cross-reference classification/introspection via the separate AI Engine API key + live model picker.
+- **Zero Placeholder Data**: Fresh slate out of the box on both Android and macOS.
 
 ---
-
-## Architecture Overview
-
-```text
-+-----------------------------------+          Google Drive (appDataFolder)         +-----------------------------------+
-|          Android App              |   OAuth 2.0 PKCE (scattermaster_sync_v1.json)   |          macOS Companion          |
-|-----------------------------------| <---------------------------------------------> |-----------------------------------|
-| VoiceWakeService + AudioWavRecorder|                                                | ScatterMasterMac (SwiftUI)        |
-| MusicFocusController + BT Router  |                                                | MenuBarExtra + 3-Pane Workbench   |
-| CornerPullContainer / Overlay     |          Cloud-First AI & Media                 | Apple Vision OCR + AVFoundation   |
-| CloudAudioTranscriber (Gemini 3)  | <---------------------------------------------> | Gemini 3 Classification & Vision  |
-| Room SQLite + ClassificationTrace |         (Offline Heuristic Fallbacks)           | Local JSON Store + Core Tests     |
-+-----------------------------------+                                                +-----------------------------------+
-```
-
----
-
-## Installation
-
-### Installing on Android
-1. Download the latest `app-debug.apk` (or release APK) from **GitHub Releases**, or build locally:
-   ```bash
-   ./gradlew assembleDebug
-   ```
-2. Install via USB or **Wireless ADB**:
-   ```bash
-   adb devices
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-3. Open **Capture, sync & theme** (tune icon in the top-right) to grant Microphone, Notification, and Bluetooth permissions, and optionally enter your Google AI Studio Gemini API key and Google OAuth Client ID.
-
-### Installing on macOS (macOS 14+)
-Option A — **Download / Package `ScatterMasterMac.app` Bundle**:
-1. Download `ScatterMasterMac-macos.zip` from **GitHub Releases**, unzip it, and move `ScatterMasterMac.app` into `/Applications`.
-2. Right-click `ScatterMasterMac.app` → **Open** on first launch if Gatekeeper prompts for an unsigned developer build.
-
-Option B — **Build & Package from Source** (requires Swift 6 / Xcode Command Line Tools):
-```bash
-cd ScatterMasterMac
-swift test
-cd ..
-./scripts/package_macos_app.sh
-open dist/ScatterMasterMac.app
-```
-Or run directly via SwiftPM:
-```bash
-cd ScatterMasterMac && swift run ScatterMasterMac
-```
-
----
-
-## Setup & Sync Guide
-
-See [docs/SETUP_AND_SYNC.md](docs/SETUP_AND_SYNC.md) for instructions on:
-- Getting a Google AI Studio API key for Gemini 3 (`gemini-3.5-flash` and `gemini-3.5-transcribe`)
-- Configuring optional OpenAI-compatible cloud transcription (Groq / OpenAI Whisper)
-- Creating Google Cloud OAuth 2.0 Client IDs for Android and macOS Drive `appDataFolder` sync
 
 ## Development & Verification
 
-- **Android tests, build, and lint**:
+- **Android unit tests, APK build & lint**:
   ```bash
   ./gradlew testDebugUnitTest assembleDebug lintDebug
   ```
-- **macOS tests and release build**:
+- **macOS tests & `.app` packaging**:
   ```bash
-  cd ScatterMasterMac && swift build -c release && swift test
+  cd ScatterMasterMac && swift test
+  cd .. && ./scripts/package_macos_app.sh
   ```
 
-## License
+## Documentation
+- [Setup, Engines & Sync Guide](docs/SETUP_AND_SYNC.md)
+- [Changelog](CHANGELOG.md)
 
+## License
 MIT — see [LICENSE](LICENSE).

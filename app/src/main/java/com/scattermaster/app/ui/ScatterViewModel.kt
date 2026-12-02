@@ -6,25 +6,39 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scattermaster.app.ScatterMasterApp
 import com.scattermaster.app.ai.ClassificationOutcome
+import com.scattermaster.app.ai.CloudAiClient
+import com.scattermaster.app.ai.CloudAudioTranscriber
 import com.scattermaster.app.ai.DatePlacementResult
+import com.scattermaster.app.ai.LocalLlmEngine
+import com.scattermaster.app.ai.LocalLlmInstallState
+import com.scattermaster.app.ai.LocalLlmModelSpec
 import com.scattermaster.app.analytics.TimeAnalyticsEngine
 import com.scattermaster.app.analytics.TimeAnalyticsSummary
 import com.scattermaster.app.capture.VoiceWakeStateBus
 import com.scattermaster.app.capture.VoiceWakeUiState
+import com.scattermaster.app.data.model.AiEngineMode
 import com.scattermaster.app.data.model.AiSynthesisReport
 import com.scattermaster.app.data.model.BucketType
 import com.scattermaster.app.data.model.CaptureEntry
 import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.CaptureWithTrace
 import com.scattermaster.app.data.model.DailyRitual
+import com.scattermaster.app.data.model.DetectedApiProvider
+import com.scattermaster.app.data.model.LocalLlmRuntimePreference
 import com.scattermaster.app.data.model.MilestoneReward
 import com.scattermaster.app.data.model.NotebookExportFormat
 import com.scattermaster.app.data.model.RitualCheckIn
 import com.scattermaster.app.data.model.RitualCheckStatus
 import com.scattermaster.app.data.model.ThemePreference
+import com.scattermaster.app.data.model.TranscriptionMode
 import com.scattermaster.app.data.prefs.AppSettings
 import com.scattermaster.app.export.NotebookBridgeExporter
 import com.scattermaster.app.ingest.IngestedMediaResult
+import com.scattermaster.app.stt.DynamicModelCatalogFetcher
+import com.scattermaster.app.stt.LocalModelCatalog
+import com.scattermaster.app.stt.LocalModelManager
+import com.scattermaster.app.stt.LocalModelSpec
+import com.scattermaster.app.stt.ModelInstallState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,6 +60,10 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
     private val googleSync = app.googleSync
     private val mediaHelper = app.mediaIngestionHelper
     val settingsStore = app.settingsStore
+
+    val localModelManager = LocalModelManager(app)
+    private val cloudTranscriber = CloudAudioTranscriber()
+    private val cloudAiClient = CloudAiClient()
 
     val captures: StateFlow<List<CaptureWithTrace>> = repository.observeCaptures()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -75,6 +93,28 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
             TimeAnalyticsEngine.summarize(emptyList()),
         )
 
+    private val _localSttModels = MutableStateFlow(
+        LocalModelCatalog.mergeWithDynamic(DynamicModelCatalogFetcher.loadCached(app)),
+    )
+    val localSttModels: StateFlow<List<LocalModelSpec>> = _localSttModels.asStateFlow()
+    val localSttInstallStates: StateFlow<Map<String, ModelInstallState>> = localModelManager.states
+    val localLlmInstallStates: StateFlow<Map<String, LocalLlmInstallState>> = LocalLlmEngine.installStates
+
+    private val _isRefreshingSttCatalog = MutableStateFlow(false)
+    val isRefreshingSttCatalog: StateFlow<Boolean> = _isRefreshingSttCatalog.asStateFlow()
+
+    private val _sttCatalogStatus = MutableStateFlow("Built-in curated catalog (${LocalModelCatalog.CURATED_MODELS.size} verified models)")
+    val sttCatalogStatus: StateFlow<String> = _sttCatalogStatus.asStateFlow()
+
+    private val _isVerifyingSttKey = MutableStateFlow(false)
+    val isVerifyingSttKey: StateFlow<Boolean> = _isVerifyingSttKey.asStateFlow()
+
+    private val _isVerifyingAiKey = MutableStateFlow(false)
+    val isVerifyingAiKey: StateFlow<Boolean> = _isVerifyingAiKey.asStateFlow()
+
+    private val _isVerifyingLocalLlm = MutableStateFlow(false)
+    val isVerifyingLocalLlm: StateFlow<Boolean> = _isVerifyingLocalLlm.asStateFlow()
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -93,6 +133,11 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    init {
+        localModelManager.refreshInstalledStates(_localSttModels.value)
+        LocalLlmEngine.refreshStates(app)
+    }
+
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
     }
@@ -109,25 +154,216 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
         settingsStore.update { it.copy(themePreference = preference) }
     }
 
+    fun setTranscriptionMode(mode: TranscriptionMode) {
+        settingsStore.update { it.copy(transcriptionMode = mode) }
+    }
+
+    fun verifyAndSaveTranscriptionKey(apiKey: String) {
+        val clean = apiKey.trim()
+        settingsStore.update {
+            it.copy(
+                transcriptionApiKey = clean,
+                transcriptionVerified = false,
+                transcriptionDetectedProvider = DetectedApiProvider.UNKNOWN,
+                transcriptionDetectedModel = "",
+                transcriptionVerifyStatus = if (clean.isEmpty()) "Not detected" else "Testing real audio clip...",
+            )
+        }
+        if (clean.isEmpty() || _isVerifyingSttKey.value) return
+        viewModelScope.launch {
+            _isVerifyingSttKey.value = true
+            val res = cloudTranscriber.verifyAndTestAudioKey(app, clean)
+            settingsStore.update {
+                it.copy(
+                    transcriptionApiKey = clean,
+                    transcriptionVerified = res.verified,
+                    transcriptionDetectedProvider = res.detectedProvider,
+                    transcriptionDetectedModel = if (res.verified) res.detectedModel else "",
+                    transcriptionVerifyStatus = res.statusMessage,
+                )
+            }
+            _statusBanner.value = res.statusMessage
+            _isVerifyingSttKey.value = false
+        }
+    }
+
+    fun refreshDynamicSttCatalog() {
+        if (_isRefreshingSttCatalog.value) return
+        viewModelScope.launch {
+            _isRefreshingSttCatalog.value = true
+            _sttCatalogStatus.value = "Fetching k2-fsa/sherpa-onnx live releases..."
+            val res = DynamicModelCatalogFetcher.refresh(app)
+            val merged = LocalModelCatalog.mergeWithDynamic(res.models)
+            _localSttModels.value = merged
+            localModelManager.refreshInstalledStates(merged)
+            _sttCatalogStatus.value = if (res.errorMessage != null) {
+                "Using cached/curated (${merged.size} models): ${res.errorMessage}"
+            } else {
+                "Loaded ${merged.size} models (${res.remoteAssetCount} live from k2-fsa/sherpa-onnx)"
+            }
+            _isRefreshingSttCatalog.value = false
+        }
+    }
+
+    fun downloadLocalSttModel(spec: LocalModelSpec) {
+        localModelManager.startDownload(spec) { success ->
+            if (success && settings.value.selectedLocalSttModelId.isBlank()) {
+                settingsStore.update { it.copy(selectedLocalSttModelId = spec.id) }
+            }
+        }
+    }
+
+    fun cancelLocalSttDownload(modelId: String) {
+        localModelManager.cancelDownload(modelId)
+    }
+
+    fun selectLocalSttModel(modelId: String) {
+        settingsStore.update {
+            it.copy(
+                transcriptionMode = TranscriptionMode.LOCAL_SHERPA,
+                selectedLocalSttModelId = modelId,
+            )
+        }
+    }
+
+    fun uninstallLocalSttModel(spec: LocalModelSpec) {
+        localModelManager.uninstall(spec)
+        if (settings.value.selectedLocalSttModelId == spec.id) {
+            val nextInstalled = _localSttModels.value.firstOrNull { localModelManager.isInstalled(it) }?.id.orEmpty()
+            settingsStore.update { it.copy(selectedLocalSttModelId = nextInstalled) }
+        }
+    }
+
+    fun setAiEngineMode(mode: AiEngineMode) {
+        settingsStore.update { it.copy(aiEngineMode = mode) }
+    }
+
+    fun verifyAndFetchAiModels(apiKey: String, preferredModel: String = "") {
+        val clean = apiKey.trim()
+        settingsStore.update {
+            it.copy(
+                aiApiKey = clean,
+                aiVerified = false,
+                aiDetectedProvider = DetectedApiProvider.UNKNOWN,
+                aiSelectedModel = "",
+                aiAvailableModels = emptyList(),
+                aiVerifyStatus = if (clean.isEmpty()) "Not detected" else "Detecting provider & fetching models...",
+            )
+        }
+        if (clean.isEmpty() || _isVerifyingAiKey.value) return
+        viewModelScope.launch {
+            _isVerifyingAiKey.value = true
+            val res = cloudAiClient.verifyAndFetchModels(clean, preferredModel)
+            settingsStore.update {
+                it.copy(
+                    aiApiKey = clean,
+                    aiVerified = res.verified,
+                    aiDetectedProvider = res.detectedProvider,
+                    aiSelectedModel = if (res.verified) res.selectedModel else "",
+                    aiAvailableModels = if (res.verified) res.availableModels else emptyList(),
+                    aiVerifyStatus = res.statusMessage,
+                    geminiApiKey = if (res.detectedProvider == DetectedApiProvider.GEMINI && res.verified) clean else it.geminiApiKey,
+                    geminiModel = if (res.detectedProvider == DetectedApiProvider.GEMINI && res.verified) res.selectedModel else it.geminiModel,
+                )
+            }
+            _statusBanner.value = res.statusMessage
+            _isVerifyingAiKey.value = false
+        }
+    }
+
+    fun selectAiModel(modelId: String) {
+        settingsStore.update {
+            it.copy(
+                aiSelectedModel = modelId,
+                aiVerifyStatus = if (it.aiVerified) "Verified ${it.aiDetectedProvider.displayName} · $modelId" else it.aiVerifyStatus,
+            )
+        }
+    }
+
+    fun downloadLocalLlmModel(spec: LocalLlmModelSpec) {
+        LocalLlmEngine.startDownload(app, spec)
+    }
+
+    fun cancelLocalLlmDownload(modelId: String) {
+        LocalLlmEngine.cancelDownload(app, modelId)
+    }
+
+    fun uninstallLocalLlmModel(spec: LocalLlmModelSpec) {
+        LocalLlmEngine.uninstall(app, spec)
+    }
+
+    fun selectLocalLlmModel(preference: LocalLlmRuntimePreference, modelId: String = settings.value.selectedLocalLlmModelId) {
+        settingsStore.update {
+            it.copy(
+                aiEngineMode = AiEngineMode.LOCAL_LLM,
+                localLlmPreference = preference,
+                selectedLocalLlmModelId = modelId,
+                localLlmVerified = false,
+                localLlmVerifyStatus = "Not tested",
+            )
+        }
+    }
+
+    fun verifyLocalLlm() {
+        if (_isVerifyingLocalLlm.value) return
+        viewModelScope.launch {
+            _isVerifyingLocalLlm.value = true
+            val cur = settings.value
+            settingsStore.update { it.copy(localLlmVerifyStatus = "Testing local LLM inference...") }
+            val res = LocalLlmEngine.verifyLocalRuntime(app, cur.localLlmPreference, cur.selectedLocalLlmModelId)
+            settingsStore.update {
+                it.copy(
+                    localLlmVerified = res.verified,
+                    localLlmVerifyStatus = res.statusMessage,
+                )
+            }
+            _statusBanner.value = res.statusMessage
+            _isVerifyingLocalLlm.value = false
+        }
+    }
+
+    fun reclassifyPendingWithAi() {
+        viewModelScope.launch {
+            val count = repository.reclassifyPendingEntries()
+            _statusBanner.value = if (count > 0) {
+                "AI classified $count pending note(s) with cross-referencing"
+            } else {
+                "No pending notes needed AI re-classification"
+            }
+        }
+    }
+
     fun previewClassify(text: String): ClassificationOutcome =
         repository.previewClassification(text)
 
     suspend fun previewDateAndPlacement(text: String): DatePlacementResult =
         repository.previewDateAndPlacement(text)
 
-    suspend fun extractImageOcr(uri: Uri): IngestedMediaResult =
-        mediaHelper.extractFromImageUri(
+    suspend fun extractImageOcr(uri: Uri): IngestedMediaResult {
+        val geminiKey = if (settings.value.aiDetectedProvider == DetectedApiProvider.GEMINI) {
+            settings.value.aiApiKey
+        } else {
+            settings.value.geminiApiKey
+        }
+        return mediaHelper.extractFromImageUri(
             uri = uri,
-            geminiApiKey = settings.value.geminiApiKey,
+            geminiApiKey = geminiKey,
             geminiModel = settings.value.geminiModel,
         )
+    }
 
-    suspend fun extractVideoNote(uri: Uri): IngestedMediaResult =
-        mediaHelper.extractFromVideoUri(
+    suspend fun extractVideoNote(uri: Uri): IngestedMediaResult {
+        val geminiKey = if (settings.value.aiDetectedProvider == DetectedApiProvider.GEMINI) {
+            settings.value.aiApiKey
+        } else {
+            settings.value.geminiApiKey
+        }
+        return mediaHelper.extractFromVideoUri(
             uri = uri,
-            geminiApiKey = settings.value.geminiApiKey,
+            geminiApiKey = geminiKey,
             geminiModel = settings.value.geminiModel,
         )
+    }
 
     fun captureThought(
         text: String,
@@ -219,7 +455,7 @@ class ScatterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val updated = repository.reclassifyWithCurrentAi(entryId)
             if (updated != null) {
-                _statusBanner.value = "Re-analyzed by ${updated.trace?.engine ?: "AI"}"
+                _statusBanner.value = "Analyzed by ${updated.trace?.engine ?: "AI"}"
             }
         }
     }

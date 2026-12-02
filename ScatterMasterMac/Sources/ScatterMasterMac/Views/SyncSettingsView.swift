@@ -4,8 +4,7 @@ import SwiftUI
 
 @Observable
 final class SyncSettingsState {
-    var geminiKey: String = ""
-    var geminiModel: String = ""
+    var aiKey: String = ""
     var googleClientId: String = ""
     var defaultPage: String = ""
 }
@@ -28,14 +27,14 @@ private struct SyncSettingsBodyView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
-                    Text("Sync, AI & appearance")
+                    Text("Review settings, AI engine & sync")
                         .font(.system(.title2, design: .serif))
                         .foregroundStyle(ScatterTheme.ink)
                     Spacer()
                     Button("Done") {
                         store.saveSettings(
-                            geminiKey: ui.geminiKey,
-                            geminiModel: ui.geminiModel,
+                            geminiKey: ui.aiKey,
+                            geminiModel: store.geminiModel,
                             googleClientId: ui.googleClientId,
                             defaultPage: ui.defaultPage
                         )
@@ -44,6 +43,10 @@ private struct SyncSettingsBodyView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(ScatterTheme.indigo)
                 }
+
+                Text("macOS is dedicated to reviewing synced thoughts, Daily Rituals, Milestone Rewards, Physical Notebook Bridge, and AI introspection (no voice wake or speech engine runs on Mac).")
+                    .font(.caption)
+                    .foregroundStyle(ScatterTheme.graphite)
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Appearance")
@@ -98,8 +101,8 @@ private struct SyncSettingsBodyView: View {
                         if store.googleTokens == nil {
                             Button(store.isSyncing ? "Authorizing..." : "Connect Google Account") {
                                 store.saveSettings(
-                                    geminiKey: ui.geminiKey,
-                                    geminiModel: ui.geminiModel,
+                                    geminiKey: ui.aiKey,
+                                    geminiModel: store.geminiModel,
                                     googleClientId: ui.googleClientId,
                                     defaultPage: ui.defaultPage
                                 )
@@ -111,8 +114,8 @@ private struct SyncSettingsBodyView: View {
                         } else {
                             Button(store.isSyncing ? "Syncing..." : "Sync now") {
                                 store.saveSettings(
-                                    geminiKey: ui.geminiKey,
-                                    geminiModel: ui.geminiModel,
+                                    geminiKey: ui.aiKey,
+                                    geminiModel: store.geminiModel,
                                     googleClientId: ui.googleClientId,
                                     defaultPage: ui.defaultPage
                                 )
@@ -130,13 +133,51 @@ private struct SyncSettingsBodyView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Native AI (Gemini Free Tier)")
+                    Text("AI Engine (Cross-Reference Judgment & Introspection)")
                         .font(.headline)
                         .foregroundStyle(ScatterTheme.ink)
-                    SecureField("Gemini API key (stored locally)", text: $ui.geminiKey)
+                    Text("Paste any Groq (`gsk_...`), Gemini (`AIza...`), OpenAI (`sk-...`), or OpenRouter (`sk-or-...`) API key. Provider & live models appear only after verification passes.")
+                        .font(.caption)
+                        .foregroundStyle(ScatterTheme.graphite)
+
+                    SecureField("Paste AI Engine API Key", text: $ui.aiKey)
                         .textFieldStyle(.roundedBorder)
-                    TextField("Gemini model (e.g., gemini-2.5-flash)", text: $ui.geminiModel)
-                        .textFieldStyle(.roundedBorder)
+
+                    HStack(spacing: 10) {
+                        Button(store.isVerifyingAi ? "Verifying & loading models..." : "Verify Key & Load Models") {
+                            Task { await store.verifyAiKey(ui.aiKey, preferredModel: store.geminiModel) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(ScatterTheme.indigo)
+                        .disabled(ui.aiKey.trimmingCharacters(in: .whitespaces).isEmpty || store.isVerifyingAi)
+
+                        if store.aiVerified {
+                            Button("Re-analyze Pending Notes") {
+                                Task { await store.reclassifyPendingEntries() }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    Text(store.aiVerified ? "Verified: \(store.aiProvider.displayName) · \(store.geminiModel)" : store.aiVerifyStatus)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(store.aiVerified ? ScatterTheme.ritualTeal : ScatterTheme.graphite)
+
+                    if store.aiVerified && !store.aiAvailableModels.isEmpty {
+                        Picker(
+                            "Selected Model",
+                            selection: Binding(
+                                get: { store.geminiModel },
+                                set: { store.selectAiModel($0) }
+                            )
+                        ) {
+                            ForEach(store.aiAvailableModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+                    }
+
+                    Divider()
                     TextField("Default physical notebook page ref", text: $ui.defaultPage)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -147,11 +188,10 @@ private struct SyncSettingsBodyView: View {
             }
             .padding(24)
         }
-        .frame(minWidth: 520, minHeight: 540)
+        .frame(minWidth: 540, minHeight: 580)
         .background(ScatterTheme.canvas)
         .onAppear {
-            ui.geminiKey = store.geminiApiKey
-            ui.geminiModel = store.geminiModel
+            ui.aiKey = store.geminiApiKey
             ui.googleClientId = store.googleClientId
             ui.defaultPage = store.defaultNotebookPage
         }

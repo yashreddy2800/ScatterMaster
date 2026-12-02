@@ -13,6 +13,11 @@ public final class ScatterStore: ObservableObject {
     @Published public var themePreference: ThemePreference
     @Published public var geminiApiKey: String
     @Published public var geminiModel: String
+    @Published public var aiProvider: MacAiProvider
+    @Published public var aiAvailableModels: [String] = []
+    @Published public var aiVerified: Bool = false
+    @Published public var aiVerifyStatus: String = "Not detected"
+    @Published public var isVerifyingAi: Bool = false
     @Published public var googleClientId: String
     @Published public var googleTokens: GoogleAuthTokens?
     @Published public var lastSyncEpochMs: Int64
@@ -37,8 +42,13 @@ public final class ScatterStore: ObservableObject {
         self.storeUrl = dir.appendingPathComponent("scattermaster_store.json")
 
         self.themePreference = ThemePreference(rawValue: defaults.string(forKey: "themePreference") ?? "") ?? .system
-        self.geminiApiKey = defaults.string(forKey: "geminiApiKey") ?? ""
-        self.geminiModel = defaults.string(forKey: "geminiModel") ?? "gemini-3.5-flash"
+        let initialKey = defaults.string(forKey: "geminiApiKey") ?? ""
+        self.geminiApiKey = initialKey
+        self.geminiModel = defaults.string(forKey: "geminiModel") ?? "gemini-2.5-flash"
+        self.aiProvider = MacAiProvider(rawValue: defaults.string(forKey: "aiProvider") ?? "") ?? MacAiProvider.detect(apiKey: initialKey)
+        self.aiAvailableModels = (defaults.array(forKey: "aiAvailableModels") as? [String]) ?? []
+        self.aiVerified = defaults.bool(forKey: "aiVerified")
+        self.aiVerifyStatus = defaults.string(forKey: "aiVerifyStatus") ?? "Not detected"
         self.googleClientId = defaults.string(forKey: "googleClientId") ?? ""
         self.lastSyncEpochMs = Int64(defaults.integer(forKey: "lastSyncEpochSec")) * 1000
         self.lastSyncStatus = defaults.string(forKey: "lastSyncStatus") ?? "Not connected"
@@ -53,9 +63,6 @@ public final class ScatterStore: ObservableObject {
         }
 
         loadFromDisk()
-        if entries.isEmpty && rituals.isEmpty && rewards.isEmpty {
-            seedStarterData()
-        }
     }
 
     public var capturesWithTraces: [CaptureWithTrace] {
@@ -74,6 +81,43 @@ public final class ScatterStore: ObservableObject {
         defaults.set(pref.rawValue, forKey: "themePreference")
     }
 
+    public func verifyAiKey(_ key: String, preferredModel: String = "") async {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.geminiApiKey = cleanKey
+        self.aiVerified = false
+        self.aiProvider = .unknown
+        self.aiVerifyStatus = cleanKey.isEmpty ? "Not detected" : "Testing key & loading models..."
+        defaults.set(cleanKey, forKey: "geminiApiKey")
+        defaults.set(false, forKey: "aiVerified")
+        guard !cleanKey.isEmpty else { return }
+
+        isVerifyingAi = true
+        let res = await gemini.verifyAndFetchModels(apiKey: cleanKey, preferredModel: preferredModel)
+        self.aiVerified = res.verified
+        self.aiProvider = res.provider
+        self.aiAvailableModels = res.availableModels
+        if res.verified && !res.selectedModel.isEmpty {
+            self.geminiModel = res.selectedModel
+            defaults.set(res.selectedModel, forKey: "geminiModel")
+        }
+        self.aiVerifyStatus = res.statusMessage
+        defaults.set(res.provider.rawValue, forKey: "aiProvider")
+        defaults.set(res.availableModels, forKey: "aiAvailableModels")
+        defaults.set(res.verified, forKey: "aiVerified")
+        defaults.set(res.statusMessage, forKey: "aiVerifyStatus")
+        isVerifyingAi = false
+        statusMessage = res.statusMessage
+    }
+
+    public func selectAiModel(_ model: String) {
+        self.geminiModel = model
+        defaults.set(model, forKey: "geminiModel")
+        if aiVerified {
+            self.aiVerifyStatus = "Verified \(aiProvider.displayName) · \(model)"
+            defaults.set(aiVerifyStatus, forKey: "aiVerifyStatus")
+        }
+    }
+
     public func saveSettings(
         geminiKey: String,
         geminiModel: String,
@@ -81,7 +125,7 @@ public final class ScatterStore: ObservableObject {
         defaultPage: String
     ) {
         self.geminiApiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.geminiModel = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-3.5-flash" : geminiModel
+        self.geminiModel = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-2.5-flash" : geminiModel
         self.googleClientId = googleClientId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.defaultNotebookPage = defaultPage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "p. 20" : defaultPage
 
@@ -114,10 +158,20 @@ public final class ScatterStore: ObservableObject {
         let cleaned = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
 
-        let outcome = await gemini.classify(rawText: cleaned, apiKey: geminiApiKey, model: geminiModel)
-        let placement = resolveDatesAndPlacement ? previewPlacement(cleaned) : nil
         let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let placement = resolveDatesAndPlacement ? previewPlacement(cleaned) : nil
         let effectiveEpoch = placement?.resolvedEpochMs ?? now
+        let outcome = await gemini.classify(
+            rawText: cleaned,
+            existingEntries: entries,
+            rituals: rituals,
+            rewards: rewards,
+            targetEntryId: nil,
+            targetTimestampMs: effectiveEpoch,
+            apiKey: geminiApiKey,
+            provider: aiProvider,
+            model: geminiModel
+        )
         let dateObj = Date(timeIntervalSince1970: TimeInterval(effectiveEpoch) / 1000.0)
 
         let cal = Calendar.current
@@ -130,6 +184,7 @@ public final class ScatterStore: ObservableObject {
         let entryId = UUID().uuidString
         let finalBucket = bucketOverride ?? outcome.bucket
         let overridden = bucketOverride != nil && bucketOverride != outcome.bucket
+        let mergedRelated = Array(Set((placement?.relatedEntryIds ?? []) + outcome.crossReferencedEntryIds))
 
         let entry = CaptureEntry(
             id: entryId,
@@ -150,7 +205,7 @@ public final class ScatterStore: ObservableObject {
             promotedRewardId: nil,
             deviceOrigin: "macOS",
             mediaSummary: mediaSummary,
-            relatedEntryIds: placement?.relatedEntryIds ?? []
+            relatedEntryIds: mergedRelated
         )
 
         let trace = ClassificationTrace(
@@ -172,7 +227,9 @@ public final class ScatterStore: ObservableObject {
             overriddenAtEpochMs: overridden ? now : nil,
             mentionedDateCue: placement?.mentionedDateCue,
             dateResolutionSummary: placement?.dateResolutionSummary,
-            placementSummary: placement?.placementSummary
+            placementSummary: placement?.placementSummary,
+            crossReferencedEntryIds: outcome.crossReferencedEntryIds,
+            crossReferenceSummary: outcome.crossReferenceSummary
         )
 
         entries.insert(entry, at: 0)
@@ -181,6 +238,65 @@ public final class ScatterStore: ObservableObject {
         statusMessage = resolveDatesAndPlacement
             ? "Imported to \(entry.localDate) (\(entry.bucket.displayName))"
             : "Captured to \(entry.bucket.displayName)"
+    }
+
+    public func reclassifyEntry(entryId: String) async {
+        guard let eIdx = entries.firstIndex(where: { $0.id == entryId }) else { return }
+        let entry = entries[eIdx]
+        let outcome = await gemini.classify(
+            rawText: entry.rawText,
+            existingEntries: entries,
+            rituals: rituals,
+            rewards: rewards,
+            targetEntryId: entry.id,
+            targetTimestampMs: entry.createdAtEpochMs,
+            apiKey: geminiApiKey,
+            provider: aiProvider,
+            model: geminiModel
+        )
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        entries[eIdx].bucket = outcome.bucket
+        entries[eIdx].tags = outcome.suggestedTags.isEmpty ? entry.tags : outcome.suggestedTags
+        entries[eIdx].relatedEntryIds = Array(Set(entry.relatedEntryIds + outcome.crossReferencedEntryIds))
+        entries[eIdx].updatedAtEpochMs = now
+
+        let existingTrace = traces.first(where: { $0.entryId == entryId })
+        let updatedTrace = ClassificationTrace(
+            id: existingTrace?.id ?? UUID().uuidString,
+            entryId: entryId,
+            engine: outcome.engine,
+            modelVersion: outcome.modelVersion,
+            initialBucket: outcome.bucket,
+            finalBucket: outcome.bucket,
+            confidence: outcome.confidence,
+            ritualScore: outcome.ritualScore,
+            rewardScore: outcome.rewardScore,
+            matchedSignals: outcome.matchedSignals,
+            reasoningSummary: outcome.reasoningSummary,
+            latencyMs: outcome.latencyMs,
+            classifiedAtEpochMs: now,
+            wasManuallyOverridden: false,
+            overrideReason: nil,
+            overriddenAtEpochMs: nil,
+            mentionedDateCue: existingTrace?.mentionedDateCue,
+            dateResolutionSummary: existingTrace?.dateResolutionSummary,
+            placementSummary: existingTrace?.placementSummary,
+            crossReferencedEntryIds: outcome.crossReferencedEntryIds,
+            crossReferenceSummary: outcome.crossReferenceSummary
+        )
+        traces.removeAll { $0.entryId == entryId }
+        traces.append(updatedTrace)
+        persistToDisk()
+        statusMessage = "Analyzed by \(outcome.engine)"
+    }
+
+    public func reclassifyPendingEntries() async {
+        let pendingIds = traces.filter {
+            $0.engine.localizedCaseInsensitiveContains("Pending") || $0.engine.localizedCaseInsensitiveContains("Heuristic")
+        }.map(\.entryId)
+        for id in pendingIds {
+            await reclassifyEntry(entryId: id)
+        }
     }
 
     public func overrideBucket(entryId: String, newBucket: BucketType) {
@@ -376,6 +492,7 @@ public final class ScatterStore: ObservableObject {
             rituals: rituals,
             rewards: rewards,
             apiKey: geminiApiKey,
+            provider: aiProvider,
             model: geminiModel
         )
         isSynthesizing = false
@@ -501,80 +618,26 @@ public final class ScatterStore: ObservableObject {
         guard let data = try? Data(contentsOf: storeUrl),
               let envelope = try? JSONDecoder().decode(SyncEnvelope.self, from: data)
         else { return }
-        self.entries = envelope.entries
-        self.traces = envelope.traces
-        self.rituals = envelope.rituals
+        let legacyEntryTexts: Set<String> = [
+            "Every morning take a 10-minute walk before checking notifications so scatterfocus ideas surface naturally",
+            "Reward myself with a slow single-origin pour-over at the corner cafe once I hit a 5-day morning walk streak",
+            "Write two unedited sentences in the paper notebook at 21:30 before shutting the desk lamp off",
+            "Pick up a bottle of deep indigo fountain pen ink after finishing the weekly scatterfocus notebook review"
+        ]
+        let legacyRitualTitles: Set<String> = [
+            "10-minute morning walk without headphones",
+            "Two-sentence notebook wind-down before bed"
+        ]
+        let legacyRewardTitles: Set<String> = [
+            "Single-origin pour-over & quiet hour at neighborhood cafe",
+            "Japanese brass fountain pen ink refill"
+        ]
+        self.entries = envelope.entries.filter { !legacyEntryTexts.contains($0.rawText) }
+        let keptIds = Set(self.entries.map(\.id))
+        self.traces = envelope.traces.filter { keptIds.contains($0.entryId) }
+        self.rituals = envelope.rituals.filter { !legacyRitualTitles.contains($0.title) }
         self.checkIns = envelope.checkIns
-        self.rewards = envelope.rewards
+        self.rewards = envelope.rewards.filter { !legacyRewardTitles.contains($0.title) }
         self.tombstones = envelope.tombstones
-    }
-
-    private func seedStarterData() {
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        let todayStr = df.string(from: Date())
-        let hour = Calendar.current.component(.hour, from: Date())
-        let id = UUID().uuidString
-        let raw = "Every morning take a 10-minute walk before checking notifications so scatterfocus ideas surface naturally"
-        let outcome = heuristic.classify(raw)
-
-        entries = [
-            CaptureEntry(
-                id: id,
-                rawText: raw,
-                createdAtEpochMs: now,
-                updatedAtEpochMs: now,
-                localDate: todayStr,
-                hourOfDay: hour,
-                dayOfWeek: 3,
-                timeBlock: TimeBlock.from(hour: hour),
-                source: .macDesktop,
-                bucket: outcome.bucket,
-                tags: outcome.suggestedTags,
-                deviceOrigin: "macOS"
-            )
-        ]
-        traces = [
-            ClassificationTrace(
-                id: UUID().uuidString,
-                entryId: id,
-                engine: outcome.engine,
-                modelVersion: outcome.modelVersion,
-                initialBucket: outcome.bucket,
-                finalBucket: outcome.bucket,
-                confidence: outcome.confidence,
-                ritualScore: outcome.ritualScore,
-                rewardScore: outcome.rewardScore,
-                matchedSignals: outcome.matchedSignals,
-                reasoningSummary: outcome.reasoningSummary,
-                latencyMs: outcome.latencyMs,
-                classifiedAtEpochMs: now
-            )
-        ]
-        rituals = [
-            DailyRitual(
-                id: UUID().uuidString,
-                title: "10-minute morning walk without headphones",
-                cueWindow: "Right after pouring first water",
-                sourceEntryId: id,
-                currentStreak: 4,
-                bestStreak: 6,
-                createdAtEpochMs: now
-            )
-        ]
-        rewards = [
-            MilestoneReward(
-                id: UUID().uuidString,
-                title: "Single-origin pour-over & quiet hour at neighborhood cafe",
-                milestoneTitle: "Complete 5 consecutive morning scatterfocus walks",
-                targetSteps: 5,
-                completedSteps: 4,
-                linkedRitualId: rituals.first?.id,
-                status: .locked,
-                createdAtEpochMs: now
-            )
-        ]
-        persistToDisk()
     }
 }

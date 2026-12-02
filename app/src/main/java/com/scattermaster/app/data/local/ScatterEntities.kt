@@ -84,6 +84,8 @@ data class ClassificationTraceEntity(
     val mentionedDateCue: String? = null,
     val dateResolutionSummary: String? = null,
     val placementSummary: String? = null,
+    val crossReferencedEntryIds: List<String> = emptyList(),
+    val crossReferenceSummary: String? = null,
 )
 
 data class CaptureWithTraceRow(
@@ -262,6 +264,8 @@ fun ClassificationTraceEntity.toDomain() = ClassificationTrace(
     mentionedDateCue = mentionedDateCue,
     dateResolutionSummary = dateResolutionSummary,
     placementSummary = placementSummary,
+    crossReferencedEntryIds = crossReferencedEntryIds,
+    crossReferenceSummary = crossReferenceSummary,
 )
 
 fun ClassificationTrace.toEntity() = ClassificationTraceEntity(
@@ -284,6 +288,8 @@ fun ClassificationTrace.toEntity() = ClassificationTraceEntity(
     mentionedDateCue = mentionedDateCue,
     dateResolutionSummary = dateResolutionSummary,
     placementSummary = placementSummary,
+    crossReferencedEntryIds = crossReferencedEntryIds,
+    crossReferenceSummary = crossReferenceSummary,
 )
 
 fun CaptureWithTraceRow.toDomain() = CaptureWithTrace(

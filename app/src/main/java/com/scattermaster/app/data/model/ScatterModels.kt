@@ -19,6 +19,8 @@ enum class BucketType(val displayName: String) {
 enum class CaptureSource(val displayName: String, val isVoice: Boolean) {
     VOICE_WAKE("Voice Wake", true),
     EARBUD("Earbuds", true),
+    FLOATING_BUBBLE("Floating Bubble", true),
+    ASSISTANT_SWIPE("Assistant Swipe", true),
     GESTURE_LEFT("Bottom-Left Pull", false),
     GESTURE_RIGHT("Bottom-Right Pull", false),
     QUICK_TILE("Quick Tile", false),
@@ -92,6 +94,8 @@ data class ClassificationTrace(
     val mentionedDateCue: String? = null,
     val dateResolutionSummary: String? = null,
     val placementSummary: String? = null,
+    val crossReferencedEntryIds: List<String> = emptyList(),
+    val crossReferenceSummary: String? = null,
 )
 
 @Serializable

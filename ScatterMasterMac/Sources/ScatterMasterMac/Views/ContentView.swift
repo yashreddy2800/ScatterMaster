@@ -148,7 +148,9 @@ private struct ContentBodyView: View {
             }
         } detail: {
             if let item = selectedItem {
-                TraceInspectorPane(store: store, item: item)
+                TraceInspectorPane(store: store, item: item) { jumpId in
+                    ui.selectedEntryId = jumpId
+                }
             } else {
                 VStack(spacing: 8) {
                     Text("Select a thought to inspect its classification & date trace")
@@ -269,6 +271,7 @@ private struct ContentBodyView: View {
 struct TraceInspectorPane: View {
     @ObservedObject var store: ScatterStore
     let item: CaptureWithTrace
+    var onSelectEntryId: (String) -> Void = { _ in }
 
     var body: some View {
         let entry = item.entry
@@ -327,6 +330,42 @@ struct TraceInspectorPane: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(ScatterTheme.hairline, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
 
+                    if trace.crossReferenceSummary != nil || !trace.crossReferencedEntryIds.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Cross-referenced context (\(trace.crossReferencedEntryIds.count) node\(trace.crossReferencedEntryIds.count == 1 ? "" : "s"))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ScatterTheme.indigo)
+                            if let summary = trace.crossReferenceSummary {
+                                Text(summary).font(.caption).foregroundStyle(ScatterTheme.ink)
+                            }
+                            ForEach(trace.crossReferencedEntryIds, id: \.self) { refId in
+                                if let linked = store.entries.first(where: { $0.id == refId }) {
+                                    Button {
+                                        onSelectEntryId(linked.id)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(linked.localDate) · \(linked.bucket.displayName)")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(ScatterTheme.indigo)
+                                            Text(linked.rawText)
+                                                .font(.caption)
+                                                .foregroundStyle(ScatterTheme.ink)
+                                                .lineLimit(2)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(8)
+                                        .background(ScatterTheme.sheet)
+                                        .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(ScatterTheme.inset)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
                     if trace.dateResolutionSummary != nil || trace.placementSummary != nil {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Date & thought-space placement")
@@ -354,6 +393,11 @@ struct TraceInspectorPane: View {
 
                     Button(entry.syncedToNotebook ? "Synced" : "Log to notebook") {
                         store.toggleNotebookSync(entryId: entry.id)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("Re-run AI judgment") {
+                        Task { await store.reclassifyEntry(entryId: entry.id) }
                     }
                     .buttonStyle(.bordered)
                 }

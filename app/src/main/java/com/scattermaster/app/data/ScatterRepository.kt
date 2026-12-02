@@ -1,10 +1,12 @@
 package com.scattermaster.app.data
 
+import android.content.Context
 import com.scattermaster.app.ai.ClassificationOutcome
+import com.scattermaster.app.ai.CrossReferenceContextBuilder
 import com.scattermaster.app.ai.DateAndPlacementResolver
 import com.scattermaster.app.ai.DatePlacementResult
-import com.scattermaster.app.ai.GeminiFreeTierClassifier
 import com.scattermaster.app.ai.OnDeviceHeuristicClassifier
+import com.scattermaster.app.ai.ScatterAiClassifier
 import com.scattermaster.app.data.local.CaptureEntryEntity
 import com.scattermaster.app.data.local.ClassificationTraceEntity
 import com.scattermaster.app.data.local.DailyRitualEntity
@@ -40,7 +42,8 @@ class ScatterRepository(
     private val dao: ScatterDao,
     private val settingsStore: AppSettingsStore,
     private val heuristicClassifier: OnDeviceHeuristicClassifier = OnDeviceHeuristicClassifier(),
-    private val geminiClassifier: GeminiFreeTierClassifier = GeminiFreeTierClassifier(heuristicClassifier),
+    private val aiClassifier: ScatterAiClassifier = ScatterAiClassifier(heuristicFallback = heuristicClassifier),
+    private val appContext: Context? = null,
 ) {
 
     fun observeCaptures(): Flow<List<CaptureWithTrace>> =
@@ -89,14 +92,26 @@ class ScatterRepository(
         require(cleaned.isNotEmpty()) { "Captured thought cannot be blank" }
 
         val settings = settingsStore.settings.value
-        val outcome = geminiClassifier.classify(
+        val existingEntries = dao.getAllCapturesWithTrace().map { it.entry.toDomain() }
+        val existingRituals = dao.getAllRituals().map { it.toDomain() }
+        val existingRewards = dao.getAllRewards().map { it.toDomain() }
+        val crossContext = CrossReferenceContextBuilder.build(
             rawText = cleaned,
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
+            targetEntryId = null,
+            targetTimestampMs = capturedAtEpochMs,
+            allEntries = existingEntries,
+            rituals = existingRituals,
+            rewards = existingRewards,
+        )
+        val outcome = aiClassifier.classify(
+            rawText = cleaned,
+            crossContext = crossContext,
+            settings = settings,
+            appContext = appContext,
         )
 
         val placement = if (resolveDatesAndPlacement) {
-            previewDateAndPlacement(cleaned)
+            DateAndPlacementResolver.resolve(cleaned, existingEntries, existingRituals, existingRewards)
         } else {
             null
         }
@@ -107,6 +122,8 @@ class ScatterRepository(
         val entryId = UUID.randomUUID().toString()
         val finalBucket = bucketOverride ?: outcome.bucket
         val overridden = bucketOverride != null && bucketOverride != outcome.bucket
+
+        val mergedRelatedIds = ((placement?.relatedEntryIds ?: emptyList()) + outcome.crossReferencedEntryIds).distinct()
 
         val entryEntity = CaptureEntryEntity(
             id = entryId,
@@ -127,7 +144,7 @@ class ScatterRepository(
             promotedRewardId = null,
             deviceOrigin = "Android",
             mediaSummary = mediaSummary,
-            relatedEntryIds = placement?.relatedEntryIds ?: emptyList(),
+            relatedEntryIds = mergedRelatedIds,
             audioFilePath = audioFilePath,
             transcriptionEngine = transcriptionEngine,
         )
@@ -152,6 +169,8 @@ class ScatterRepository(
             mentionedDateCue = placement?.mentionedDateCue,
             dateResolutionSummary = placement?.dateResolutionSummary,
             placementSummary = placement?.placementSummary,
+            crossReferencedEntryIds = outcome.crossReferencedEntryIds,
+            crossReferenceSummary = outcome.crossReferenceSummary,
         )
 
         dao.insertEntryWithTrace(entryEntity, traceEntity)
@@ -161,17 +180,29 @@ class ScatterRepository(
     suspend fun reclassifyWithCurrentAi(entryId: String): CaptureWithTrace? {
         val row = dao.getCaptureWithTrace(entryId) ?: return null
         val settings = settingsStore.settings.value
-        val outcome = geminiClassifier.classify(
+        val allEntries = dao.getAllCapturesWithTrace().map { it.entry.toDomain() }
+        val allRituals = dao.getAllRituals().map { it.toDomain() }
+        val allRewards = dao.getAllRewards().map { it.toDomain() }
+        val crossContext = CrossReferenceContextBuilder.build(
             rawText = row.entry.rawText,
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
+            targetEntryId = entryId,
+            targetTimestampMs = row.entry.createdAtEpochMs,
+            allEntries = allEntries,
+            rituals = allRituals,
+            rewards = allRewards,
         )
-        val placement = previewDateAndPlacement(row.entry.rawText)
+        val outcome = aiClassifier.classify(
+            rawText = row.entry.rawText,
+            crossContext = crossContext,
+            settings = settings,
+            appContext = appContext,
+        )
+        val placement = DateAndPlacementResolver.resolve(row.entry.rawText, allEntries, allRituals, allRewards)
         val now = System.currentTimeMillis()
         val updatedEntry = row.entry.copy(
             bucket = outcome.bucket,
             tags = outcome.suggestedTags.ifEmpty { row.entry.tags },
-            relatedEntryIds = placement.relatedEntryIds,
+            relatedEntryIds = (placement.relatedEntryIds + outcome.crossReferencedEntryIds).distinct(),
             updatedAtEpochMs = now,
         )
         val updatedTrace = ClassificationTraceEntity(
@@ -194,9 +225,27 @@ class ScatterRepository(
             mentionedDateCue = row.trace?.mentionedDateCue ?: placement.mentionedDateCue,
             dateResolutionSummary = row.trace?.dateResolutionSummary ?: placement.dateResolutionSummary,
             placementSummary = placement.placementSummary,
+            crossReferencedEntryIds = outcome.crossReferencedEntryIds,
+            crossReferenceSummary = outcome.crossReferenceSummary,
         )
         dao.insertEntryWithTrace(updatedEntry, updatedTrace)
         return CaptureWithTrace(updatedEntry.toDomain(), updatedTrace.toDomain())
+    }
+
+    suspend fun reclassifyPendingEntries(): Int {
+        val pending = dao.getAllCapturesWithTrace()
+            .filter { row ->
+                row.trace?.engine?.contains("Pending", ignoreCase = true) == true ||
+                    row.trace?.engine?.contains("Heuristic", ignoreCase = true) == true
+            }
+        var updatedCount = 0
+        pending.forEach { row ->
+            val updated = reclassifyWithCurrentAi(row.entry.id)
+            if (updated?.trace?.engine?.contains("Pending", ignoreCase = true) == false) {
+                updatedCount++
+            }
+        }
+        return updatedCount
     }
 
     suspend fun overrideBucket(
@@ -479,12 +528,12 @@ class ScatterRepository(
         val rituals = dao.getAllRituals().map { it.toDomain() }
         val rewards = dao.getAllRewards().map { it.toDomain() }
         val settings = settingsStore.settings.value
-        return geminiClassifier.synthesize(
+        return aiClassifier.synthesize(
             entries = entries,
             rituals = rituals,
             rewards = rewards,
-            apiKey = settings.geminiApiKey,
-            model = settings.geminiModel,
+            settings = settings,
+            appContext = appContext,
         )
     }
 

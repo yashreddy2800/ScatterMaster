@@ -40,6 +40,16 @@ class WakePhraseMatcherTest {
     }
 
     @Test
+    fun `detects and strips hardcoded stop notepad command`() {
+        val raw = "Finish outlining chapter three tomorrow morning stop notepad"
+        assertTrue(WakePhraseMatcher.containsStopPhrase(raw))
+        assertEquals(
+            "Finish outlining chapter three tomorrow morning",
+            WakePhraseMatcher.stripTrailingStopPhrase(raw),
+        )
+    }
+
+    @Test
     fun `generates valid 44-byte RIFF WAVE header for 16kHz mono PCM16`() {
         val header = AudioWavRecorder.wavHeader(pcmDataBytes = 32_000L)
         assertEquals(44, header.size)

@@ -3,6 +3,21 @@
 All notable changes to ScatterMaster are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- **Two Separate Engines (Independent Keys & Verification)**:
+  - **Voice Transcription Engine (Android `"Hey Notepad"` & Floating Bubble)**: Choose between **Cloud Transcription** (`Paste Transcription API Key (Groq recommended)` with auto-detection, live chunked Groq streaming, and a real 16 kHz `.wav` audio test before revealing `Verified` status) and **Local On-Device Models**.
+  - **AI Classification & Cross-Referencing Engine (Android & macOS)**: Dedicated AI Engine key flow (Groq, Gemini, OpenAI, OpenRouter) with `/models` live model selection, verification test, and optional Android on-demand **Local LLM** (`System Gemini Nano` via ML Kit GenAI or `.litertlm` via LiteRT-LM with automatic unload).
+- **Multi-Node Cross-Referencing**: `CrossReferenceContextBuilder` supplies adjacent previous/forward timeline notes, topically matching notes, Daily Rituals, and Milestone Rewards so AI classification cites `crossReferencedEntryIds` and `crossReferenceSummary` in `ClassificationTrace`.
+- **Comprehensive & Dynamic Offline STT Catalog**: Integrated `sherpa-onnx` 1.13.3 + `onnxruntime` 1.24.3 with 27 curated models (Kroko Streaming, Streaming Zipformer/Paraformer, Moonshine, Parakeet TDT, Canary, SenseVoice, Dolphin, Whisper INT8) plus live refresh from `k2-fsa/sherpa-onnx` GitHub Releases (`asr-models`), displaying all 7 metadata attributes with zero pre-bundled weights.
+- **Floating Bubble Overlay, Assistant Role & 5-Second Review**: Added `ScatterAccessibilityService` movable floating capture bubble across apps and lit lock screen, `ScatterInteractionService` (`ROLE_ASSISTANT`) bottom-corner swipe, `"Stop Notepad"` / Stop-button recording lifecycle (no silence cutoff), 5-second editable countdown review (paused when typing/touching), DictateKeyboard-clean in-app Quick Notepad, and guided onboarding wizard.
+
+### Fixed
+- **Bottom Tabs Unblocked**: Removed `CornerPullContainer` from `MainActivity` so `Stream` and `Rhythm` bottom navigation tabs respond cleanly.
+- **Zero Placeholder Data**: Removed pre-seeded sample thoughts, rituals, and rewards from both Android (`ScatterDatabase` v4 migration) and macOS (`ScatterStore`).
+- **macOS Review Scope**: Dedicated `ScatterMasterMac` strictly to reviewing synced entries, habits, milestone rewards, and AI introspection (no `"Hey Notepad"` or transcription engine on Mac).
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

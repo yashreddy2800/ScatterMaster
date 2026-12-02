@@ -1,5 +1,50 @@
 import Foundation
 
+public enum MacAiProvider: String, Codable, CaseIterable, Sendable {
+    case groq = "GROQ"
+    case gemini = "GEMINI"
+    case openai = "OPENAI"
+    case openrouter = "OPENROUTER"
+    case unknown = "UNKNOWN"
+
+    public var displayName: String {
+        switch self {
+        case .groq: "Groq"
+        case .gemini: "Google Gemini"
+        case .openai: "OpenAI"
+        case .openrouter: "OpenRouter"
+        case .unknown: "Not detected"
+        }
+    }
+
+    public var baseUrl: String {
+        switch self {
+        case .groq: "https://api.groq.com/openai/v1"
+        case .gemini: "https://generativelanguage.googleapis.com/v1beta"
+        case .openai: "https://api.openai.com/v1"
+        case .openrouter: "https://openrouter.ai/api/v1"
+        case .unknown: ""
+        }
+    }
+
+    public static func detect(apiKey: String) -> MacAiProvider {
+        let k = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if k.hasPrefix("gsk_") { return .groq }
+        if k.hasPrefix("AIza") { return .gemini }
+        if k.hasPrefix("sk-or-") { return .openrouter }
+        if k.hasPrefix("sk-") { return .openai }
+        return .unknown
+    }
+}
+
+public struct AiKeyVerificationResult: Sendable {
+    public let verified: Bool
+    public let provider: MacAiProvider
+    public let selectedModel: String
+    public let availableModels: [String]
+    public let statusMessage: String
+}
+
 public struct ClassificationOutcome: Sendable, Equatable {
     public let bucket: BucketType
     public let confidence: Float
@@ -11,6 +56,36 @@ public struct ClassificationOutcome: Sendable, Equatable {
     public let modelVersion: String
     public let suggestedTags: [String]
     public let latencyMs: Int64
+    public let crossReferencedEntryIds: [String]
+    public let crossReferenceSummary: String?
+
+    public init(
+        bucket: BucketType,
+        confidence: Float,
+        ritualScore: Float,
+        rewardScore: Float,
+        matchedSignals: [String],
+        reasoningSummary: String,
+        engine: String,
+        modelVersion: String,
+        suggestedTags: [String],
+        latencyMs: Int64,
+        crossReferencedEntryIds: [String] = [],
+        crossReferenceSummary: String? = nil
+    ) {
+        self.bucket = bucket
+        self.confidence = confidence
+        self.ritualScore = ritualScore
+        self.rewardScore = rewardScore
+        self.matchedSignals = matchedSignals
+        self.reasoningSummary = reasoningSummary
+        self.engine = engine
+        self.modelVersion = modelVersion
+        self.suggestedTags = suggestedTags
+        self.latencyMs = latencyMs
+        self.crossReferencedEntryIds = crossReferencedEntryIds
+        self.crossReferenceSummary = crossReferenceSummary
+    }
 }
 
 private struct SignalRule {
@@ -62,7 +137,7 @@ public final class OnDeviceHeuristicClassifier: Sendable {
 
     public init() {}
 
-    public func classify(_ rawText: String) -> ClassificationOutcome {
+    public func classify(_ rawText: String, pendingReason: String? = nil) -> ClassificationOutcome {
         let start = DispatchTime.now().uptimeNanoseconds
         let normalized = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
@@ -102,30 +177,27 @@ public final class OnDeviceHeuristicClassifier: Sendable {
         case .dailyRitual:
             let combined = ritualHits + Array(rewardHits.prefix(1))
             matchedSignals = combined.isEmpty ? ["default action bias: repeatable personal note"] : combined
-            if ritualHits.isEmpty {
-                reasoning = "Classified as a Daily Ritual as a low-friction everyday habit candidate; adjust to Milestone Reward if meant as a gated treat."
-            } else {
-                reasoning = "Classified as a Daily Ritual because it expresses a repeatable micro-practice (\(ritualHits.prefix(2).joined(separator: ", ")))."
-            }
+            reasoning = ritualHits.isEmpty
+                ? "Classified as a Daily Ritual as a low-friction everyday habit candidate; adjust to Milestone Reward if meant as a gated treat."
+                : "Classified as a Daily Ritual because it expresses a repeatable micro-practice (\(ritualHits.prefix(2).joined(separator: ", ")))."
         case .milestoneReward:
             let combined = rewardHits + Array(ritualHits.prefix(1))
             matchedSignals = combined.isEmpty ? ["reward phrasing bias"] : combined
-            if rewardHits.isEmpty {
-                reasoning = "Classified as a Milestone Reward based on reward-oriented phrasing."
-            } else {
-                reasoning = "Classified as a Milestone Reward because it points to an earned treat or milestone-gated outcome (\(rewardHits.prefix(2).joined(separator: ", ")))."
-            }
+            reasoning = rewardHits.isEmpty
+                ? "Classified as a Milestone Reward based on reward-oriented phrasing."
+                : "Classified as a Milestone Reward because it points to an earned treat or milestone-gated outcome (\(rewardHits.prefix(2).joined(separator: ", ")))."
         }
 
         var tags: [String] = []
         for (keyword, tag) in tagKeywords where normalized.contains(keyword) {
-            if !tags.contains(tag) {
-                tags.append(tag)
-            }
+            if !tags.contains(tag) { tags.append(tag) }
             if tags.count >= 3 { break }
         }
 
         let elapsedMs = max(1, Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
+        let engineLabel = (pendingReason?.isEmpty == false)
+            ? "Pending AI Judgment (\(pendingReason!))"
+            : "On-Device Scatterfocus Heuristic"
         return ClassificationOutcome(
             bucket: bucket,
             confidence: confidence,
@@ -133,10 +205,10 @@ public final class OnDeviceHeuristicClassifier: Sendable {
             rewardScore: rewardScore,
             matchedSignals: matchedSignals,
             reasoningSummary: reasoning,
-            engine: "On-Device Scatterfocus Heuristic",
-            modelVersion: "rules-v1.2",
+            engine: engineLabel,
+            modelVersion: "heuristic-fallback",
             suggestedTags: tags,
-            latencyMs: elapsedMs,
+            latencyMs: elapsedMs
         )
     }
 }
@@ -150,9 +222,7 @@ public final class GeminiFreeTierClassifier: Sendable {
 
     private struct GeminiRequest: Encodable {
         struct Content: Encodable {
-            struct Part: Encodable {
-                let text: String
-            }
+            struct Part: Encodable { let text: String }
             let parts: [Part]
         }
         struct GenerationConfig: Encodable {
@@ -163,17 +233,14 @@ public final class GeminiFreeTierClassifier: Sendable {
         let generationConfig: GenerationConfig
     }
 
-    private struct GeminiResponse: Decodable {
-        struct Candidate: Decodable {
-            struct Content: Decodable {
-                struct Part: Decodable {
-                    let text: String?
-                }
-                let parts: [Part]?
-            }
-            let content: Content?
+    private struct OpenAiChatRequest: Encodable {
+        struct Message: Encodable {
+            let role: String
+            let content: String
         }
-        let candidates: [Candidate]?
+        let model: String
+        let messages: [Message]
+        let temperature: Double
     }
 
     private struct ClassificationDTO: Decodable {
@@ -183,6 +250,8 @@ public final class GeminiFreeTierClassifier: Sendable {
         let rewardScore: Float?
         let matchedSignals: [String]?
         let reasoningSummary: String?
+        let crossReferencedEntryIds: [String]?
+        let crossReferenceSummary: String?
         let tags: [String]?
     }
 
@@ -193,74 +262,170 @@ public final class GeminiFreeTierClassifier: Sendable {
         let suggestedActions: [String]?
     }
 
-    public func classify(rawText: String, apiKey: String, model: String) async -> ClassificationOutcome {
+    public func verifyAndFetchModels(apiKey: String, preferredModel: String = "") async -> AiKeyVerificationResult {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else {
-            return fallback.classify(rawText)
+            return AiKeyVerificationResult(
+                verified: false,
+                provider: .unknown,
+                selectedModel: "",
+                availableModels: [],
+                statusMessage: "Not detected (paste Groq, Gemini, OpenAI, or OpenRouter AI key)"
+            )
         }
 
-        let start = DispatchTime.now().uptimeNanoseconds
-        let prompt = """
-        You classify personal scatterfocus thoughts into one of two buckets:
-        1) DAILY_RITUAL: 1% daily habits, micro-routines, attention boundaries, or daily reflection practices.
-        2) MILESTONE_REWARD: treats, purchases, restorative breaks, or celebrations earned after completing a milestone or streak.
+        let detected = MacAiProvider.detect(apiKey: cleanKey)
+        let candidates: [MacAiProvider] = detected == .unknown ? [.groq, .gemini, .openai, .openrouter] : [detected]
+        var lastError = ""
 
+        for provider in candidates {
+            do {
+                let models = try await fetchModels(apiKey: cleanKey, provider: provider)
+                let chosen: String = {
+                    let trimmed = preferredModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, models.isEmpty || models.contains(trimmed) { return trimmed }
+                    return defaultModel(for: provider, models: models)
+                }()
+                let testOut = try await completeJson(
+                    apiKey: cleanKey,
+                    provider: provider,
+                    model: chosen,
+                    systemPrompt: "Return valid JSON only.",
+                    userPrompt: #"Respond with {"ok":true}"#
+                )
+                guard testOut.contains("{") else {
+                    lastError = "Unexpected non-JSON AI output"
+                    continue
+                }
+                return AiKeyVerificationResult(
+                    verified: true,
+                    provider: provider,
+                    selectedModel: chosen,
+                    availableModels: models,
+                    statusMessage: "Verified \(provider.displayName) · \(chosen) (\(models.count) models)"
+                )
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+
+        return AiKeyVerificationResult(
+            verified: false,
+            provider: .unknown,
+            selectedModel: "",
+            availableModels: [],
+            statusMessage: lastError.isEmpty ? "Not detected" : "Not detected (\(lastError))"
+        )
+    }
+
+    public func classify(
+        rawText: String,
+        existingEntries: [CaptureEntry] = [],
+        rituals: [DailyRitual] = [],
+        rewards: [MilestoneReward] = [],
+        targetEntryId: String? = nil,
+        targetTimestampMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        apiKey: String,
+        provider: MacAiProvider = .unknown,
+        model: String
+    ) async -> ClassificationOutcome {
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            return fallback.classify(rawText, pendingReason: "No AI Key Configured")
+        }
+
+        let resolvedProvider = provider == .unknown ? MacAiProvider.detect(apiKey: cleanKey) : provider
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultModel(for: resolvedProvider, models: [])
+            : model
+
+        let candidates = buildCrossReferenceCandidates(
+            rawText: rawText,
+            targetEntryId: targetEntryId,
+            targetTimestampMs: targetTimestampMs,
+            allEntries: existingEntries
+        )
+        let candidateIds = Set(candidates.map(\.id))
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let notesBlock = candidates.isEmpty ? "(none yet)" : candidates.map { e in
+            let dt = df.string(from: Date(timeIntervalSince1970: Double(e.createdAtEpochMs) / 1000.0))
+            return "- id=\"\(e.id)\" | \(dt) | bucket=\(e.bucket.rawValue) | text=\"\(e.rawText.prefix(180))\""
+        }.joined(separator: "\n")
+
+        let ritualsBlock = rituals.prefix(12).map { "- ritual=\"\($0.title.prefix(90))\" (streak=\($0.currentStreak))" }.joined(separator: "\n")
+        let rewardsBlock = rewards.prefix(12).map { "- reward=\"\($0.title.prefix(80))\" milestone=\"\($0.milestoneTitle.prefix(80))\" (\($0.completedSteps)/\($0.targetSteps))" }.joined(separator: "\n")
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        let systemPrompt = """
+        You are ScatterMaster's cross-referencing judgment engine. Classify the thought into EXACTLY one bucket:
+        - "DAILY_RITUAL": recurring 1% habit, practice, routine cue, or attention boundary.
+        - "MILESTONE_REWARD": milestone-gated treat, reward, purchase, milestone marker, or earned rest.
+
+        Cross-reference previous notes, forward/adjacent notes, related notes, Daily Rituals, and Milestone Rewards below before deciding.
         Return strict JSON with keys:
         - "bucket": "DAILY_RITUAL" or "MILESTONE_REWARD"
         - "confidence": number 0.0..1.0
         - "ritualScore": number 0.0..1.0
         - "rewardScore": number 0.0..1.0
-        - "matchedSignals": array of 2-4 short exact phrases or cues from the thought explaining why
-        - "reasoningSummary": 1-2 clear sentences explaining the classification trace without jargon
-        - "tags": up to 3 short lowercase topic tags
-
-        Thought: "\(rawText.replacingOccurrences(of: "\"", with: "'"))"
+        - "matchedSignals": array of 2-4 concise phrases
+        - "reasoningSummary": 1-2 sentences
+        - "crossReferencedEntryIds": array of exact IDs from Timeline Notes that influenced your judgment
+        - "crossReferenceSummary": 1 sentence explaining the cross-reference context
+        - "tags": up to 3 short lowercase tags
         """
 
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.replacingOccurrences(of: "models/", with: "")):generateContent") else {
-            return fallback.classify(rawText)
-        }
+        let userPrompt = """
+        Target Thought:
+        "\(rawText.replacingOccurrences(of: "\"", with: "'"))"
+
+        Timeline Notes:
+        \(notesBlock)
+
+        Daily Rituals:
+        \(ritualsBlock.isEmpty ? "(none)" : ritualsBlock)
+
+        Milestone Rewards:
+        \(rewardsBlock.isEmpty ? "(none)" : rewardsBlock)
+        """
 
         do {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 15
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
-            let body = GeminiRequest(
-                contents: [.init(parts: [.init(text: prompt)])],
-                generationConfig: .init(temperature: 0.15, responseMimeType: "application/json")
+            let jsonText = try await completeJson(
+                apiKey: cleanKey,
+                provider: resolvedProvider,
+                model: resolvedModel,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt
             )
-            req.httpBody = try JSONEncoder().encode(body)
-
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return fallback.classify(rawText)
-            }
-            let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
-            guard let jsonText = decoded.candidates?.first?.content?.parts?.first?.text,
-                  let innerData = jsonText.data(using: .utf8)
-            else {
-                return fallback.classify(rawText)
+            guard let innerData = jsonText.data(using: .utf8) else {
+                return fallback.classify(rawText, pendingReason: "Invalid JSON")
             }
             let dto = try JSONDecoder().decode(ClassificationDTO.self, from: innerData)
             let bucket: BucketType = (dto.bucket ?? "").uppercased() == "MILESTONE_REWARD" ? .milestoneReward : .dailyRitual
             let elapsedMs = max(1, Int64((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
+            let validRefs = (dto.crossReferencedEntryIds ?? []).filter { candidateIds.contains($0) }
 
             return ClassificationOutcome(
                 bucket: bucket,
-                confidence: min(0.99, max(0.05, dto.confidence ?? 0.85)),
+                confidence: min(0.99, max(0.1, dto.confidence ?? 0.85)),
                 ritualScore: min(1, max(0, dto.ritualScore ?? 0.8)),
                 rewardScore: min(1, max(0, dto.rewardScore ?? 0.2)),
-                matchedSignals: (dto.matchedSignals?.isEmpty == false) ? dto.matchedSignals! : ["gemini semantic intent"],
-                reasoningSummary: (dto.reasoningSummary?.isEmpty == false) ? dto.reasoningSummary! : "Classified by \(model) based on semantic habit vs. reward intent.",
-                engine: "Gemini 3 Cloud",
-                modelVersion: model,
+                matchedSignals: (dto.matchedSignals?.isEmpty == false) ? dto.matchedSignals! : ["semantic cross-reference judgment"],
+                reasoningSummary: (dto.reasoningSummary?.isEmpty == false)
+                    ? dto.reasoningSummary!
+                    : "Classified by \(resolvedModel) with timeline cross-referencing.",
+                engine: "\(resolvedProvider.displayName) Cross-Ref AI",
+                modelVersion: resolvedModel,
                 suggestedTags: Array((dto.tags ?? []).map { $0.lowercased() }.prefix(3)),
-                latencyMs: elapsedMs
+                latencyMs: elapsedMs,
+                crossReferencedEntryIds: validRefs,
+                crossReferenceSummary: (dto.crossReferenceSummary?.isEmpty == false)
+                    ? dto.crossReferenceSummary
+                    : (validRefs.isEmpty ? nil : "Cross-referenced \(validRefs.count) neighboring note(s).")
             )
         } catch {
-            return fallback.classify(rawText)
+            return fallback.classify(rawText, pendingReason: error.localizedDescription)
         }
     }
 
@@ -269,20 +434,24 @@ public final class GeminiFreeTierClassifier: Sendable {
         rituals: [DailyRitual],
         rewards: [MilestoneReward],
         apiKey: String,
+        provider: MacAiProvider = .unknown,
         model: String
     ) async -> AiSynthesisReport {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanKey.isEmpty, !entries.isEmpty,
-              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model.replacingOccurrences(of: "models/", with: "")):generateContent")
-        else {
+        guard !cleanKey.isEmpty, !entries.isEmpty else {
             return localSynthesis(entries: entries, rituals: rituals, rewards: rewards)
         }
+        let resolvedProvider = provider == .unknown ? MacAiProvider.detect(apiKey: cleanKey) : provider
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultModel(for: resolvedProvider, models: [])
+            : model
 
-        let digest = entries.prefix(25).map { entry in
+        let digest = entries.prefix(30).map { entry in
             "- [\(entry.localDate) \(String(format: "%02d", entry.hourOfDay)):00 \(entry.timeBlock.label)] (\(entry.bucket.displayName), \(entry.source.displayName)): \(entry.rawText)"
         }.joined(separator: "\n")
 
-        let prompt = """
+        let sysPrompt = "You analyze personal habits, milestone rewards, and timeline patterns. Return valid JSON only."
+        let userPrompt = """
         Analyze these scatterfocus captures, daily rituals (\(rituals.count)), and milestone rewards (\(rewards.count)).
         Return strict JSON with:
         - "headline": crisp 1-sentence synthesis
@@ -295,31 +464,20 @@ public final class GeminiFreeTierClassifier: Sendable {
         """
 
         do {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 18
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
-            req.httpBody = try JSONEncoder().encode(
-                GeminiRequest(
-                    contents: [.init(parts: [.init(text: prompt)])],
-                    generationConfig: .init(temperature: 0.25, responseMimeType: "application/json")
-                )
+            let jsonText = try await completeJson(
+                apiKey: cleanKey,
+                provider: resolvedProvider,
+                model: resolvedModel,
+                systemPrompt: sysPrompt,
+                userPrompt: userPrompt
             )
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return localSynthesis(entries: entries, rituals: rituals, rewards: rewards)
-            }
-            let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
-            guard let jsonText = decoded.candidates?.first?.content?.parts?.first?.text,
-                  let innerData = jsonText.data(using: .utf8)
-            else {
+            guard let innerData = jsonText.data(using: .utf8) else {
                 return localSynthesis(entries: entries, rituals: rituals, rewards: rewards)
             }
             let dto = try JSONDecoder().decode(SynthesisDTO.self, from: innerData)
             return AiSynthesisReport(
                 generatedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
-                engine: "Gemini 3 Cloud (\(model))",
+                engine: "\(resolvedProvider.displayName) (\(resolvedModel))",
                 headline: dto.headline ?? "Your captures balance steady micro-habits with earned milestone rewards.",
                 keyThemes: dto.keyThemes ?? ["Daily grounding", "Earned rest"],
                 timePatternInsight: dto.timePatternInsight ?? "Most thoughts surface during transition windows.",
@@ -339,11 +497,11 @@ public final class GeminiFreeTierClassifier: Sendable {
         guard !entries.isEmpty else {
             return AiSynthesisReport(
                 generatedAtEpochMs: now,
-                engine: "On-Device Synthesis",
-                headline: "Capture or import a thought to begin surfacing themes and rhythms.",
-                keyThemes: ["Fresh slate"],
-                timePatternInsight: "Timestamps will reveal your peak scatterfocus window once notes arrive.",
-                suggestedActions: ["Drop a notebook photo, paste an AI note, or jot a quick thought."]
+                engine: "On-Device Summary",
+                headline: "No synced thoughts yet. Sync via Google Drive or import media/notes to begin reviewing patterns.",
+                keyThemes: ["Ready for review"],
+                timePatternInsight: "Timestamps will reveal your peak scatterfocus window once real entries arrive.",
+                suggestedActions: ["Connect Google Sync and paste your AI Engine API key in Setup."]
             )
         }
 
@@ -376,9 +534,164 @@ public final class GeminiFreeTierClassifier: Sendable {
             generatedAtEpochMs: now,
             engine: "On-Device Synthesis",
             headline: "Across \(entries.count) captures, your mind leans \(ritualCount >= rewardCount ? "toward 1% rituals" : "toward milestone rewards") (\(ritualCount) rituals, \(rewardCount) rewards).",
-            keyThemes: topTags.isEmpty ? ["walks", "habit cues", "rewards"] : topTags,
+            keyThemes: topTags.isEmpty ? ["rituals", "clarity", "rewards"] : topTags,
             timePatternInsight: peakInsight,
             suggestedActions: actions
         )
+    }
+
+    private func fetchModels(apiKey: String, provider: MacAiProvider) async throws -> [String] {
+        guard let url = URL(string: "\(provider.baseUrl)/models") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        if provider == .gemini {
+            req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        } else {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw NSError(domain: "ScatterMacAI", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+        }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        var ids: [String] = []
+        if provider == .gemini {
+            for item in (root["models"] as? [[String: Any]] ?? []) {
+                if let name = item["name"] as? String {
+                    let clean = name.replacingOccurrences(of: "models/", with: "")
+                    let methods = item["supportedGenerationMethods"] as? [String] ?? []
+                    if methods.isEmpty || methods.contains("generateContent") {
+                        ids.append(clean)
+                    }
+                }
+            }
+        } else {
+            for item in (root["data"] as? [[String: Any]] ?? []) {
+                if let id = item["id"] as? String { ids.append(id) }
+            }
+        }
+        return Array(Set(ids.filter { id in
+            let l = id.lowercased()
+            return !l.contains("whisper") && !l.contains("transcribe") && !l.contains("tts") && !l.contains("embedding") && !l.contains("guard")
+        })).sorted()
+    }
+
+    private func completeJson(
+        apiKey: String,
+        provider: MacAiProvider,
+        model: String,
+        systemPrompt: String,
+        userPrompt: String
+    ) async throws -> String {
+        if provider == .gemini {
+            let cleanModel = model.replacingOccurrences(of: "models/", with: "")
+            guard let url = URL(string: "\(provider.baseUrl)/models/\(cleanModel):generateContent") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 18
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+            req.httpBody = try JSONEncoder().encode(
+                GeminiRequest(
+                    contents: [.init(parts: [.init(text: "\(systemPrompt)\n\n\(userPrompt)")])],
+                    generationConfig: .init(temperature: 0.1, responseMimeType: "application/json")
+                )
+            )
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw NSError(domain: "ScatterMacAI", code: code, userInfo: [NSLocalizedDescriptionKey: "Gemini HTTP \(code)"])
+            }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let cands = root["candidates"] as? [[String: Any]],
+                  let content = cands.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]]
+            else {
+                throw NSError(domain: "ScatterMacAI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty response"])
+            }
+            let text = parts.compactMap { $0["text"] as? String }.joined()
+            return extractJsonObject(text)
+        } else {
+            guard let url = URL(string: "\(provider.baseUrl)/chat/completions") else {
+                throw URLError(.badURL)
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 18
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONEncoder().encode(
+                OpenAiChatRequest(
+                    model: model,
+                    messages: [.init(role: "system", content: systemPrompt), .init(role: "user", content: userPrompt)],
+                    temperature: 0.1
+                )
+            )
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw NSError(domain: "ScatterMacAI", code: code, userInfo: [NSLocalizedDescriptionKey: "\(provider.displayName) HTTP \(code)"])
+            }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = root["choices"] as? [[String: Any]],
+                  let msg = choices.first?["message"] as? [String: Any],
+                  let content = msg["content"] as? String
+            else {
+                throw NSError(domain: "ScatterMacAI", code: -1, userInfo: [NSLocalizedDescriptionKey: "Empty response"])
+            }
+            return extractJsonObject(content)
+        }
+    }
+
+    private func defaultModel(for provider: MacAiProvider, models: [String]) -> String {
+        let preferred: [String] = switch provider {
+        case .groq: ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"]
+        case .gemini: ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.0-flash"]
+        case .openai: ["gpt-4.1-mini", "gpt-4o-mini"]
+        case .openrouter: ["google/gemini-2.5-flash", "openai/gpt-4o-mini"]
+        case .unknown: []
+        }
+        return preferred.first(where: { p in models.contains(p) }) ?? models.first ?? preferred.first ?? "gemini-2.5-flash"
+    }
+
+    private func buildCrossReferenceCandidates(
+        rawText: String,
+        targetEntryId: String?,
+        targetTimestampMs: Int64,
+        allEntries: [CaptureEntry]
+    ) -> [CaptureEntry] {
+        let others = allEntries.filter { $0.id != targetEntryId }
+        let sorted = others.sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
+        let prev = Array(sorted.filter { $0.createdAtEpochMs <= targetTimestampMs }.suffix(5))
+        let fwd = Array(sorted.filter { $0.createdAtEpochMs > targetTimestampMs }.prefix(4))
+        let tokens = Set(rawText.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 })
+        let related = others.filter { e in
+            let et = Set(e.rawText.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            return !tokens.isDisjoint(with: et)
+        }.prefix(5)
+        var seen = Set<String>()
+        var combined: [CaptureEntry] = []
+        for e in (prev + fwd + related) where seen.insert(e.id).inserted {
+            combined.append(e)
+            if combined.count >= 14 { break }
+        }
+        return combined.sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
+    }
+
+    private func extractJsonObject(_ raw: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+            return String(trimmed[start...end])
+        }
+        return trimmed
     }
 }

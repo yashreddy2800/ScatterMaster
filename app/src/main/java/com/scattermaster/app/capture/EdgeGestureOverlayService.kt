@@ -50,28 +50,30 @@ class EdgeGestureOverlayService : Service() {
         removeHandles()
 
         val density = resources.displayMetrics.density
-        val handleSizePx = (34 * density).toInt()
+        val stripWidthPx = (20 * density).toInt()
+        val stripHeightPx = (84 * density).toInt()
         val thresholdPx = app.settingsStore.settings.value.cornerPullThresholdDp * density
         val settings = app.settingsStore.settings.value
 
         if (settings.leftCornerTriggerEnabled) {
-            leftHandle = createCornerView(isLeft = true, sizePx = handleSizePx, thresholdPx = thresholdPx).also {
-                wm.addView(it, createLayoutParams(Gravity.BOTTOM or Gravity.START, handleSizePx))
+            leftHandle = createCornerView(isLeft = true, thresholdPx = thresholdPx).also {
+                wm.addView(it, createLayoutParams(Gravity.BOTTOM or Gravity.START, stripWidthPx, stripHeightPx))
             }
         }
         if (settings.rightCornerTriggerEnabled) {
-            rightHandle = createCornerView(isLeft = false, sizePx = handleSizePx, thresholdPx = thresholdPx).also {
-                wm.addView(it, createLayoutParams(Gravity.BOTTOM or Gravity.END, handleSizePx))
+            rightHandle = createCornerView(isLeft = false, thresholdPx = thresholdPx).also {
+                wm.addView(it, createLayoutParams(Gravity.BOTTOM or Gravity.END, stripWidthPx, stripHeightPx))
             }
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun createCornerView(isLeft: Boolean, sizePx: Int, thresholdPx: Float): View {
+    private fun createCornerView(isLeft: Boolean, thresholdPx: Float): View {
         val view = View(this)
         view.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.argb(48, 43, 76, 126))
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 24f
+            setColor(Color.argb(38, 43, 76, 126))
         }
         var downX = 0f
         var downY = 0f
@@ -98,7 +100,7 @@ class EdgeGestureOverlayService : Service() {
                             val launchIntent = QuickCaptureActivity.createIntent(
                                 this,
                                 source = source,
-                                startVoiceImmediately = false,
+                                startVoiceImmediately = true,
                             ).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
@@ -113,18 +115,18 @@ class EdgeGestureOverlayService : Service() {
         return view
     }
 
-    private fun createLayoutParams(gravity: Int, sizePx: Int): WindowManager.LayoutParams =
+    private fun createLayoutParams(gravity: Int, widthPx: Int, heightPx: Int): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            widthPx,
+            heightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
             this.gravity = gravity
-            x = 8
-            y = 18
+            x = 0
+            y = 12
         }
 
     private fun buildNotification(): Notification {

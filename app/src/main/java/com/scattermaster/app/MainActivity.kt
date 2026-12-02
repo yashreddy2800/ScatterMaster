@@ -78,11 +78,11 @@ import com.scattermaster.app.data.model.CaptureSource
 import com.scattermaster.app.data.model.CaptureWithTrace
 import com.scattermaster.app.data.model.ThemePreference
 import com.scattermaster.app.ui.ScatterViewModel
-import com.scattermaster.app.ui.components.CornerPullContainer
 import com.scattermaster.app.ui.components.QuickCaptureSheet
 import com.scattermaster.app.ui.components.TraceInspectorSheet
 import com.scattermaster.app.ui.screens.CaptureSetupSheet
 import com.scattermaster.app.ui.screens.IngestSheet
+import com.scattermaster.app.ui.screens.OnboardingWizardDialog
 import com.scattermaster.app.ui.screens.RewardsScreen
 import com.scattermaster.app.ui.screens.RhythmBridgeScreen
 import com.scattermaster.app.ui.screens.RitualsScreen
@@ -158,12 +158,22 @@ private fun ScatterMasterRoot(
     val isSyncing by vm.isSyncing.collectAsState()
     val statusBanner by vm.statusBanner.collectAsState()
 
+    val localSttModels by vm.localSttModels.collectAsState()
+    val localSttInstallStates by vm.localSttInstallStates.collectAsState()
+    val isRefreshingSttCatalog by vm.isRefreshingSttCatalog.collectAsState()
+    val sttCatalogStatus by vm.sttCatalogStatus.collectAsState()
+    val isVerifyingSttKey by vm.isVerifyingSttKey.collectAsState()
+    val isVerifyingAiKey by vm.isVerifyingAiKey.collectAsState()
+    val localLlmInstallStates by vm.localLlmInstallStates.collectAsState()
+    val isVerifyingLocalLlm by vm.isVerifyingLocalLlm.collectAsState()
+
     var activeTab by remember { mutableStateOf(ScatterTab.STREAM) }
     var quickCaptureSource by remember { mutableStateOf<CaptureSource?>(null) }
     var startVoiceInSheet by remember { mutableStateOf(false) }
     var inspectedTraceItem by remember { mutableStateOf<CaptureWithTrace?>(null) }
     var showCaptureSetup by remember { mutableStateOf(false) }
     var showIngestSheet by remember { mutableStateOf(false) }
+    var forceShowOnboarding by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -240,16 +250,7 @@ private fun ScatterMasterRoot(
         LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, MMM d"))
     }
 
-    CornerPullContainer(
-        leftEnabled = settings.leftCornerTriggerEnabled,
-        rightEnabled = settings.rightCornerTriggerEnabled,
-        thresholdDp = settings.cornerPullThresholdDp,
-        onCornerTriggered = { source ->
-            startVoiceInSheet = false
-            quickCaptureSource = source
-        },
-    ) {
-        Scaffold(
+    Scaffold(
             containerColor = palette.canvas,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
@@ -465,7 +466,6 @@ private fun ScatterMasterRoot(
                     )
                 }
             }
-        }
     }
 
     val openSource = quickCaptureSource
@@ -535,7 +535,9 @@ private fun ScatterMasterRoot(
         ) {
             TraceInspectorSheet(
                 item = liveItem,
-                hasGeminiKey = settings.geminiApiKey.isNotBlank(),
+                allCaptures = captures,
+                hasVerifiedAi = settings.hasAnyVerifiedAi,
+                onInspectLinkedCapture = { linked -> inspectedTraceItem = linked },
                 onOverrideBucket = { nextBucket ->
                     vm.overrideBucket(liveItem.entry.id, nextBucket)
                 },
@@ -574,25 +576,61 @@ private fun ScatterMasterRoot(
                 hasNotificationPermission = hasNotificationPermission,
                 hasBluetoothPermission = hasBluetoothPermission,
                 hasOverlayPermission = hasOverlayPermission,
+                localSttModels = localSttModels,
+                localSttInstallStates = localSttInstallStates,
+                isRefreshingSttCatalog = isRefreshingSttCatalog,
+                sttCatalogStatus = sttCatalogStatus,
+                isVerifyingSttKey = isVerifyingSttKey,
+                isVerifyingAiKey = isVerifyingAiKey,
+                localLlmInstallStates = localLlmInstallStates,
+                isVerifyingLocalLlm = isVerifyingLocalLlm,
                 onRequestCapturePermissions = { requestCapturePermissions() },
                 onToggleVoiceWake = { toggleVoiceWake(it) },
                 onToggleCornerOverlay = { toggleCornerOverlay(it) },
                 onSetTheme = vm::setThemePreference,
+                onSetTranscriptionMode = vm::setTranscriptionMode,
+                onVerifyAndSaveSttKey = vm::verifyAndSaveTranscriptionKey,
+                onRefreshSttCatalog = vm::refreshDynamicSttCatalog,
+                onDownloadLocalSttModel = vm::downloadLocalSttModel,
+                onCancelLocalSttDownload = vm::cancelLocalSttDownload,
+                onSelectLocalSttModel = vm::selectLocalSttModel,
+                onUninstallLocalSttModel = vm::uninstallLocalSttModel,
+                onSetAiEngineMode = vm::setAiEngineMode,
+                onVerifyAndFetchAiModels = vm::verifyAndFetchAiModels,
+                onSelectAiModel = vm::selectAiModel,
+                onSelectLocalLlm = vm::selectLocalLlmModel,
+                onDownloadLocalLlmModel = vm::downloadLocalLlmModel,
+                onCancelLocalLlmDownload = vm::cancelLocalLlmDownload,
+                onUninstallLocalLlmModel = vm::uninstallLocalLlmModel,
+                onVerifyLocalLlm = vm::verifyLocalLlm,
+                onReclassifyPending = vm::reclassifyPendingWithAi,
+                onOpenOnboardingWizard = {
+                    showCaptureSetup = false
+                    forceShowOnboarding = true
+                },
                 onStartGoogleOAuth = vm::startGoogleOAuth,
                 onSyncNow = vm::syncNow,
                 onSignOutGoogle = vm::signOutGoogle,
                 onUpdateSettings = vm.settingsStore::update,
-                onTestWakeCapture = { simulatedText ->
-                    vm.captureThought(
-                        text = simulatedText,
-                        source = if (voiceWakeState.isExternalHeadset) CaptureSource.EARBUD else CaptureSource.VOICE_WAKE,
-                        audioDeviceName = voiceWakeState.activeAudioRoute,
-                        bucketOverride = null,
-                    )
-                    showCaptureSetup = false
-                },
                 onDismiss = { showCaptureSetup = false },
             )
         }
+    }
+
+    if (!settings.onboardingCompleted || forceShowOnboarding) {
+        OnboardingWizardDialog(
+            settings = settings,
+            hasMicPermission = hasMicPermission,
+            hasNotificationPermission = hasNotificationPermission,
+            hasBluetoothPermission = hasBluetoothPermission,
+            hasOverlayPermission = hasOverlayPermission,
+            onRequestRuntimePermissions = { requestCapturePermissions() },
+            onEnableVoiceWake = { toggleVoiceWake(true) },
+            onOpenEngineSetup = { showCaptureSetup = true },
+            onFinishOnboarding = {
+                forceShowOnboarding = false
+                vm.settingsStore.update { it.copy(onboardingCompleted = true) }
+            },
+        )
     }
 }

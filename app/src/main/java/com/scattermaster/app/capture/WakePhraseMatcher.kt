@@ -14,7 +14,6 @@ object WakePhraseMatcher {
         val variants = buildList {
             add(normalizedWake)
             if (normalizedWake == "hey notepad") {
-                // Common ASR phonetic variations under background music or distance
                 add("hey note pad")
                 add("a notepad")
                 add("a note pad")
@@ -38,6 +37,38 @@ object WakePhraseMatcher {
             }
         }
         return MatchResult(matched = false, trailingThought = "")
+    }
+
+    private val stopPhraseRegex = Regex(
+        """(?i)(?:^|[\s,.;:!?-]+)(stop[\s,.;:!?-]+note\s*pads?|top[\s,.;:!?-]+notepad|stop[\s,.;:!?-]+note)\b[\s,.;:!?]*$""",
+    )
+
+    private val anyStopPhraseRegex = Regex(
+        """(?i)\b(stop[\s,.;:!?-]+note\s*pads?|top[\s,.;:!?-]+notepad)\b""",
+    )
+
+    fun containsStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad"): Boolean {
+        val normalizedStop = normalize(configuredStopPhrase).ifBlank { "stop notepad" }
+        if (normalizedStop == "stop notepad") {
+            return anyStopPhraseRegex.containsMatchIn(transcript) || stopPhraseRegex.containsMatchIn(transcript.trim())
+        }
+        val words = normalizedStop.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
+        return Regex("""\b$words\b""", RegexOption.IGNORE_CASE).containsMatchIn(transcript)
+    }
+
+    fun stripTrailingStopPhrase(transcript: String, configuredStopPhrase: String = "stop notepad"): String {
+        val trimmed = transcript.trim()
+        val normalizedStop = normalize(configuredStopPhrase).ifBlank { "stop notepad" }
+        val customRegex = if (normalizedStop != "stop notepad") {
+            val words = normalizedStop.split(" ").filter { it.isNotBlank() }.joinToString("""[\s,.;:!?-]+""") { Regex.escape(it) }
+            Regex("""(?i)(?:^|[\s,.;:!?-]+)\b$words\b[\s,.;:!?]*$""")
+        } else {
+            stopPhraseRegex
+        }
+        return trimmed
+            .replace(customRegex, "")
+            .replace(Regex("""[\s,.;:!?]+$"""), "")
+            .trim()
     }
 
     private fun normalize(value: String): String =
