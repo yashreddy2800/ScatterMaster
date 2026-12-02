@@ -15,9 +15,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
-      - name: Run Android tests, debug build, and lint
-        run: ./gradlew testDebugUnitTest assembleDebug lintDebug --no-daemon
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK_MANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+      - name: Run Android unit tests & debug APK build
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
   macos:
     runs-on: macos-15

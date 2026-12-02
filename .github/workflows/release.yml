@@ -21,19 +21,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Java & Android SDK
+      - name: Set up Java 17
         if: matrix.platform == 'android'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - if: matrix.platform == 'android'
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        if: matrix.platform == 'android'
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK_MANAGER="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
 
       - name: Build Android APK
         if: matrix.platform == 'android'
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/ScatterMaster-v${VERSION}-android.apk"
 
       - name: Build & Package macOS App
         if: matrix.platform == 'macos'
@@ -46,14 +54,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: scattermaster-android
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/ScatterMaster-v*-android.apk
 
       - name: Upload macOS Archive artifact
         if: matrix.platform == 'macos'
         uses: actions/upload-artifact@v4
         with:
           name: scattermaster-macos
-          path: dist/ScatterMasterMac-*-macos.zip
+          path: dist/ScatterMasterMac-v*-macos.zip
 
   publish-release:
     needs: build-and-release
@@ -65,5 +73,7 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          name: "ScatterMaster ${{ github.ref_name }}"
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: release-artifacts/*
           generate_release_notes: true
